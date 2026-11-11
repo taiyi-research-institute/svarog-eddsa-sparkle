@@ -20,8 +20,29 @@ use crate::aes::{AEAD, aes_decrypt, aes_encrypt};
 use crate::dlog_proof::{DLogProof, dlog_prove, dlog_verify};
 use crate::make_map;
 use crate::rng::fill_random;
+use crate::secure_messenger::SecureMessenger;
 
 pub async fn keygen(
+    chan: impl TrMessenger,
+    sid: String,
+    players: HashSet<usize>,
+    i: usize,
+    th: usize,
+    imported_ui: Option<Integer>,
+    chain_code: Option<[u8; 32]>,
+) -> Resultat<Keystore<Curve25519>> {
+    assert_throw!(
+        players.contains(&i),
+        "InvalidArgument",
+        format!("keygen: party {} not in players", i)
+    );
+    let chan = SecureMessenger::establish(chan, &sid, &players, i)
+        .await
+        .catch("SecureChannelFailed", "keygen")?;
+    keygen_inner(chan, sid, players, i, th, imported_ui, chain_code).await
+}
+
+pub(crate) async fn keygen_inner(
     mut chan: impl TrMessenger,
     sid: String,
     players: HashSet<usize>,

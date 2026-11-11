@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use svarog_curve25519::{Curve25519, Point, Scalar};
 use svarog_lagrange::{Keystore, VerifiableSecretSharing};
 
-use crate::keygen;
+use crate::keygen::keygen_inner;
+use crate::secure_messenger::SecureMessenger;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct AliveAnnounce {
@@ -27,7 +28,7 @@ struct AliveAnnounce {
 }
 
 pub async fn reshare(
-    mut chan: impl TrMessenger,
+    chan: impl TrMessenger,
     sid: String,
     new_players: HashSet<usize>,
     i: usize,
@@ -48,6 +49,10 @@ pub async fn reshare(
             "reshare: keystore's old player set must match new_players"
         );
     }
+
+    let mut chan = SecureMessenger::establish(chan, &sid, &new_players, i)
+        .await
+        .catch("SecureChannelFailed", "reshare")?;
 
     let others: Vec<usize> = {
         let mut v: Vec<usize> = new_players.iter().copied().filter(|&p| p != i).collect();
@@ -171,7 +176,7 @@ pub async fn reshare(
     let imported_ui = Some(ui_scalar.to_int());
 
     // -- Reuse keygen with forced constant term + chain code --
-    let ks = keygen(chan, sid, new_players, i, th, imported_ui, Some(chain_code)).await?;
+    let ks = keygen_inner(chan, sid, new_players, i, th, imported_ui, Some(chain_code)).await?;
 
     assert_throw!(
         ks.public_key() == expected_pk,
@@ -180,4 +185,91 @@ pub async fn reshare(
     );
 
     Ok(ks)
+}
+
+#[cfg(test)]
+mod secure_regression_tests {
+    use super::*;
+    use crate::toy_messenger::ToyMessenger;
+    use dashmap::DashMap;
+    use std::sync::Arc;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_lost_shares_can_reshare_and_sign() {
+        let players = HashSet::from([1, 2, 3, 4]);
+        let db = Arc::new(DashMap::new());
+        let mut tasks = Vec::new();
+        for &id in &players {
+            let (db, players) = (db.clone(), players.clone());
+            tasks.push(tokio::spawn(async move {
+                crate::keygen(
+                    ToyMessenger::new(db),
+                    "kg".into(),
+                    players,
+                    id,
+                    2,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+            }));
+        }
+        let mut old = Vec::new();
+        for task in tasks {
+            old.push(task.await.unwrap());
+        }
+        let expected = old[0].public_key();
+
+        let db = Arc::new(DashMap::new());
+        let mut tasks = Vec::new();
+        for ks in old {
+            let (db, players) = (db.clone(), players.clone());
+            tasks.push(tokio::spawn(async move {
+                let old = if ks.i <= 2 { Some(&ks) } else { None };
+                reshare(
+                    ToyMessenger::new(db),
+                    "refresh".into(),
+                    players,
+                    ks.i,
+                    2,
+                    old,
+                )
+                .await
+                .unwrap()
+            }));
+        }
+        let mut refreshed = Vec::new();
+        for task in tasks {
+            let ks = task.await.unwrap();
+            assert_eq!(ks.public_key(), expected);
+            if ks.i >= 3 {
+                refreshed.push(ks);
+            }
+        }
+
+        let db = Arc::new(DashMap::new());
+        let mut tasks = Vec::new();
+        for ks in refreshed {
+            let db = db.clone();
+            tasks.push(tokio::spawn(async move {
+                crate::sign_batch(
+                    ToyMessenger::new(db),
+                    "after-refresh".into(),
+                    HashSet::from([3, 4]),
+                    &ks,
+                    vec![Scalar::default()],
+                    vec![b"two recovered participants".to_vec()],
+                )
+                .await
+                .unwrap()
+            }));
+        }
+        for task in tasks {
+            let sig = task.await.unwrap();
+            sig[0]
+                .verify(&expected, b"two recovered participants")
+                .unwrap();
+        }
+    }
 }

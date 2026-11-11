@@ -19,6 +19,7 @@ use svarog_curve25519::{Curve25519, Point, Scalar};
 use svarog_lagrange::{Keystore, VerifiableSecretSharing};
 
 use crate::macros::make_vec_with;
+use crate::secure_messenger::SecureMessenger;
 use crate::{let_immutable, make_map, make_vec};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -28,7 +29,7 @@ pub struct Signature {
 }
 
 pub async fn sign_batch(
-    mut chan: impl TrMessenger,
+    chan: impl TrMessenger,
     sid: String,
     signers: HashSet<usize>,
     keystore: &Keystore<Curve25519>,
@@ -59,6 +60,10 @@ pub async fn sign_batch(
             ntask
         )
     );
+
+    let mut chan = SecureMessenger::establish(chan, sid, &signers, my_id)
+        .await
+        .catch("SecureChannelFailed", "sign_batch")?;
 
     let mut S: Vec<usize> = signers.iter().cloned().collect();
     S.sort();
