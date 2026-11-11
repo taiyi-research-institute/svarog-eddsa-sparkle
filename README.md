@@ -8,7 +8,7 @@
 
 ```toml
 [dependencies]
-svarog-eddsa-sparkle = "0.1.0"
+svarog-eddsa-sparkle = "0.1.1"
 ```
 
 接口从 crate 根导出，具体参数和返回值见 API 文档。
@@ -28,7 +28,7 @@ svarog-eddsa-sparkle = "0.1.0"
 
 ## 发布检查
 
-`0.1.0` 从 `main` 分支准备发布，正式版本以最终提交和 `v0.1.0` 标签对应的源码为准。
+`0.1.1` 从 `main` 分支准备发布，正式版本以最终提交和 `v0.1.1` 标签对应的源码为准。
 检查脚本依次执行格式检查、测试、Clippy、文档构建、打包与发布预演，任一步失败都会停止。
 依赖使用根目录的 `Cargo.lock`，测试使用四个并行测试线程。
 
@@ -47,7 +47,7 @@ scripts/prepublish.sh --allow-dirty
 ## 正式发布
 
 将发布准备修改提交到 `main`，在干净工作区重跑默认检查。
-核对最终提交并创建 `v0.1.0` 标签后，执行 `cargo publish --locked` 上传。
+核对最终提交并创建 `v0.1.1` 标签后，执行 `cargo publish --locked` 上传。
 发布完成后，将对应提交和标签推送到远端，确保源码可追溯。
 
 ## 许可证
