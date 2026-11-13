@@ -1,6 +1,6 @@
 [package]
 name = "svarog-eddsa-sparkle"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Sparkle threshold EdDSA with distributed key generation, batch signing, and share rotation."
 repository = "https://github.com/taiyi-research-institute/svarog-eddsa-sparkle"
@@ -11,7 +11,7 @@ license = "MIT OR Apache-2.0"
 aes-gcm = "0.10"
 blake2 = "0.10"
 digest = "0.10"
-erreur = "0.2"
+erreur = "0.2.2"
 
 hex = "0.4"
 rand = "0.10"
@@ -22,9 +22,9 @@ serde_bytes = "0.11"
 snow = "=0.10.0"
 sha2 = "0.11"
 
-curve-abstract = "0.1.0"
-svarog-curve25519 = "0.1.0"
-svarog-lagrange = "0.1.0"
+curve-abstract = "0.1.1"
+svarog-curve25519 = "0.1.1"
+svarog-lagrange = "0.1.1"
 
 [dev-dependencies]
 dashmap = "6"
