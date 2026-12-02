@@ -18,8 +18,10 @@ use serde::{Deserialize, Serialize};
 use svarog_curve25519::{Curve25519, Point, Scalar};
 use svarog_lagrange::{Keystore, VerifiableSecretSharing};
 
+use crate::checked_root_public_key;
 use crate::keygen::keygen_inner;
 use crate::secure_messenger::SecureMessenger;
+use crate::validate_public_key;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct AliveAnnounce {
@@ -41,14 +43,21 @@ pub async fn reshare(
         format!("reshare: party {} not in new_players", i)
     );
 
-    if let Some(ks) = old_keystore {
+    let my_announce = if let Some(ks) = old_keystore {
         let old_set: HashSet<usize> = ks.vss_scheme.keys().copied().collect();
         assert_throw!(
             old_set == new_players,
             "InvalidArgument",
             "reshare: keystore's old player set must match new_players"
         );
-    }
+        let pk = checked_root_public_key(ks)?;
+        AliveAnnounce {
+            has_share: true,
+            pk_and_cc: Some((pk, ks.chain_code)),
+        }
+    } else {
+        AliveAnnounce::default()
+    };
 
     let mut chan = SecureMessenger::establish(chan, &sid, &new_players, i)
         .await
@@ -66,14 +75,6 @@ pub async fn reshare(
     };
 
     // -- Round 0a: alive announcement + (expected_pk, chain_code) broadcast --
-    let my_announce = match old_keystore {
-        Some(ks) => AliveAnnounce {
-            has_share: true,
-            pk_and_cc: Some((ks.public_key(), ks.chain_code)),
-        },
-        None => AliveAnnounce::default(),
-    };
-
     let mut announces: HashMap<usize, AliveAnnounce> = HashMap::new();
     let _ = announces.insert(i, my_announce.clone());
     for &j in &others {
@@ -125,6 +126,7 @@ pub async fn reshare(
         }
     }
     let (expected_pk, chain_code) = consensus.unwrap();
+    validate_public_key(&expected_pk)?;
 
     // -- Round 0b: producer random split + P2P --
     let mut received_splits: HashMap<usize, Scalar> = HashMap::new();

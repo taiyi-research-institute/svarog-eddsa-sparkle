@@ -2,18 +2,19 @@
 //!
 //! Stages:
 //! 1. [FiX]      Broadcast Feldman commitments $F_i(X) = (g f_i)_0, \ldots, (g f_i)_{t-1}$.
-//! 2. [xij_ct]   DH-AES encrypted share exchange $f_i(j)$. Verify via Feldman on receipt.
-//! 3. [xi_proof] DLog proof for own final share $x_i$, mutually verified.
+//! 2. [FiX_digest] Confirm that all players received the same commitment table.
+//! 3. [xij_ct]   DH-AES encrypted share exchange $f_i(j)$. Verify via Feldman on receipt.
+//! 4. [xi_proof] DLog proof for own final share $x_i$, mutually verified.
 //!
 //! Output: `svarog_lagrange::Keystore<Curve25519>`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use curve_abstract::{TrCurve, TrMessenger, TrPoint as _, TrScalar as _};
 use erreur::*;
 use rug::{Integer, integer::Order};
-use sha2::{Digest, Sha512};
-use svarog_curve25519::Curve25519;
+use sha2::{Digest, Sha256, Sha512};
+use svarog_curve25519::{Curve25519, Point};
 use svarog_lagrange::{Keystore, VerifiableSecretSharing};
 
 use crate::aes::{AEAD, aes_decrypt, aes_encrypt};
@@ -21,6 +22,30 @@ use crate::dlog_proof::{DLogProof, dlog_prove, dlog_verify};
 use crate::make_map;
 use crate::rng::fill_random;
 use crate::secure_messenger::SecureMessenger;
+use crate::validate_public_key;
+
+pub(super) fn commitment_view_digest(
+    sid: &str,
+    threshold: usize,
+    commitments: &HashMap<usize, Vec<Point>>,
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"svarog-eddsa-sparkle/keygen/FiX/v1");
+    hash.update((sid.len() as u64).to_be_bytes());
+    hash.update(sid.as_bytes());
+    hash.update((threshold as u64).to_be_bytes());
+    hash.update((commitments.len() as u64).to_be_bytes());
+    let mut rows: Vec<_> = commitments.iter().collect();
+    rows.sort_unstable_by_key(|&(player, _)| *player);
+    for (&player, coefficients) in rows {
+        hash.update((player as u64).to_be_bytes());
+        hash.update((coefficients.len() as u64).to_be_bytes());
+        for point in coefficients {
+            hash.update(point.to_bytes());
+        }
+    }
+    hash.finalize().into()
+}
 
 pub async fn keygen(
     chan: impl TrMessenger,
@@ -96,12 +121,30 @@ pub(crate) async fn keygen_inner(
     let _ = FjX_recv.insert(i, FiX);
     let vss_scheme = FjX_recv;
 
+    // Compare the full table over the authenticated peer channels before releasing shares.
+    let digest = commitment_view_digest(&sid, th, &vss_scheme);
+    let mut peer_digests = make_map!(&others, [0u8; 32]);
+    for (&j, received) in &mut peer_digests {
+        chan.register_send(&digest, &sid, "FiX_digest", i, j, 0);
+        chan.register_recv(received, &sid, "FiX_digest", j, i, 0);
+    }
+    chan.exchange()
+        .await
+        .catch("ExchangeFailed", "keygen stage: FiX_digest")?;
+    for (j, received) in peer_digests {
+        assert_throw!(
+            received == digest,
+            "CommitmentViewMismatch",
+            format!("keygen: commitment table digest differs from peer {}", j)
+        );
+    }
+
     let mut pk = Curve25519::identity().clone();
     for j in &players {
         let guj = &vss_scheme.get(j).unwrap()[0];
         pk = pk.add(guj);
     }
-    let pk = pk;
+    validate_public_key(&pk)?;
 
     // ===== [xij_ct] DH-AES encrypted share exchange =====
     let mut aes_key_hold = make_map!(&others, Vec::<u8>::new());

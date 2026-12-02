@@ -99,7 +99,7 @@ impl TrMessenger for ToyMessenger {
     }
 }
 
-fn index(sid: &str, topic: &str, src: usize, dst: usize, seq: usize) -> u128 {
+pub(super) fn index(sid: &str, topic: &str, src: usize, dst: usize, seq: usize) -> u128 {
     let mut hasher = Blake2bVar::new(16).unwrap();
     hasher.update(sid.as_bytes());
     hasher.update(b"|");

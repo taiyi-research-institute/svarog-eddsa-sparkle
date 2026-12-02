@@ -20,7 +20,7 @@ use svarog_lagrange::{Keystore, VerifiableSecretSharing};
 
 use crate::macros::make_vec_with;
 use crate::secure_messenger::SecureMessenger;
-use crate::{let_immutable, make_map, make_vec};
+use crate::{checked_root_public_key, let_immutable, make_map, make_vec, validate_public_key};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Signature {
@@ -36,7 +36,6 @@ pub async fn sign_batch(
     offsets: Vec<Scalar>,
     msgs: Vec<Vec<u8>>,
 ) -> Resultat<Vec<Signature>> {
-    let base_pk = keystore.public_key();
     let sid = &sid;
     let my_id = keystore.i;
     assert_throw!(
@@ -61,6 +60,14 @@ pub async fn sign_batch(
         )
     );
 
+    let base_pk = checked_root_public_key(keystore)?;
+    let mut child_pk_vec = Vec::with_capacity(ntask);
+    for offset in &offsets {
+        let child_pk = base_pk.add_gx(offset);
+        validate_public_key(&child_pk)?;
+        child_pk_vec.push(child_pk);
+    }
+
     let mut chan = SecureMessenger::establish(chan, sid, &signers, my_id)
         .await
         .catch("SecureChannelFailed", "sign_batch")?;
@@ -80,12 +87,10 @@ pub async fn sign_batch(
     };
 
     // Non-hardened derivation (per-task tweak).
-    let mut child_pk_vec = make_vec!(ntask, Point::default());
     let mut vss_scheme_vec = make_vec!(ntask, HashMap::<usize, Vec<Point>>::new());
     let mut xi_hold = make_vec!(ntask, Scalar::default());
     for seq in 0..ntask {
         let tweak_sk = offsets[seq].clone();
-        let child_pk = base_pk.add_gx(&tweak_sk);
         let mut vss_scheme = keystore.vss_scheme.clone();
         let mut xi = keystore.xi.clone();
         xi = xi.add(&tweak_sk);
@@ -94,11 +99,10 @@ pub async fn sign_batch(
         let guj = vss_scheme.get_mut(&j).unwrap().get_mut(0).unwrap();
         *guj = guj.add_gx(&tweak_sk);
 
-        child_pk_vec[seq] = child_pk;
         vss_scheme_vec[seq] = vss_scheme;
         xi_hold[seq] = xi;
     }
-    let_immutable!(child_pk_vec, vss_scheme_vec, xi_hold);
+    let_immutable!(vss_scheme_vec, xi_hold);
 
     // -- R1 broadcast $\mathrm{ComR}_i = H(m, S, R_i)$ --
     let ri_hold = make_vec_with(ntask, |_| Scalar::new_rand());
@@ -238,6 +242,7 @@ pub async fn sign_batch(
 
 impl Signature {
     pub fn verify(&self, pk: &Point, m: &[u8]) -> Resultat<()> {
+        validate_public_key(pk)?;
         let c = Sha512::new()
             .chain(self.R.to_bytes())
             .chain(pk.to_bytes())

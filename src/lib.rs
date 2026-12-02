@@ -8,6 +8,10 @@
 
 #![allow(nonstandard_style)]
 
+use curve_abstract::TrCurve;
+use erreur::{Resultat, assert_throw};
+use svarog_curve25519::{Curve25519, Point};
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -30,3 +34,25 @@ mod reshare;
 pub use reshare::reshare;
 
 pub type Keystore = svarog_lagrange::Keystore<svarog_curve25519::Curve25519>;
+
+/// Checks that a prime-order subgroup point can be used as an EdDSA public key.
+/// Call this before registering or storing a public key supplied by another party.
+pub fn validate_public_key(pk: &Point) -> Resultat<()> {
+    assert_throw!(
+        pk != Curve25519::identity(),
+        "InvalidPublicKey",
+        "the identity point cannot be used as an EdDSA public key"
+    );
+    Ok(())
+}
+
+fn checked_root_public_key(keystore: &Keystore) -> Resultat<Point> {
+    assert_throw!(
+        keystore.vss_scheme.values().all(|row| !row.is_empty()),
+        "InvalidPublicKey",
+        "cannot compute the public key without each member's constant commitment"
+    );
+    let pk = keystore.public_key();
+    validate_public_key(&pk)?;
+    Ok(pk)
+}
