@@ -13,6 +13,8 @@ use erreur::{Resultat, assert_throw};
 use svarog_curve25519::{Curve25519, Point};
 
 #[cfg(test)]
+mod decode_memory;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod toy_messenger;
@@ -23,6 +25,7 @@ pub(crate) mod aes;
 pub(crate) mod dlog_proof;
 pub(crate) mod rng;
 mod secure_messenger;
+mod wire_pickle;
 
 mod keygen;
 pub use keygen::keygen;
