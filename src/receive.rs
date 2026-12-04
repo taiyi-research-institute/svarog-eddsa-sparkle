@@ -1,6 +1,11 @@
 //! Receive limits shared by the protocol and its underlying transport.
 
+mod legacy;
+pub(crate) use legacy::Legacy;
+
+use crate::wire_pickle::{self, Limits};
 use curve_abstract::TrMessenger;
+use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, BufRead, Read};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -81,8 +86,33 @@ impl BudgetState {
         }
         Ok(())
     }
+
+    fn run(
+        &self,
+        max: usize,
+        encoded_len: io::Result<usize>,
+        deliver: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.check()?;
+        let result = encoded_len.and_then(|len| {
+            if len > max {
+                return Err(invalid("receive frame exceeds byte limit"));
+            }
+            self.remaining
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                    remaining.checked_sub(len)
+                })
+                .map_err(|_| invalid("receive round exceeds byte limit"))?;
+            deliver()
+        });
+        if result.is_err() {
+            self.failed.store(true, Ordering::Release);
+        }
+        result
+    }
 }
 
+#[derive(Clone)]
 pub(crate) struct RoundBudget(Arc<BudgetState>);
 
 impl RoundBudget {
@@ -93,40 +123,132 @@ impl RoundBudget {
         }))
     }
 
-    pub(crate) fn frame<T: Send + Sync + 'static>(
+    fn slot<T: Send + Sync + 'static>(
+        &self,
+    ) -> (
+        impl FnOnce(T) -> io::Result<()> + Send + 'static,
+        FrameSlot<T>,
+    ) {
+        let value = Arc::new(OnceLock::new());
+        let destination = Arc::clone(&value);
+        (
+            move |value| {
+                destination
+                    .set(value)
+                    .map_err(|_| invalid("duplicate frame"))
+            },
+            FrameSlot {
+                value,
+                round: self.0.clone(),
+            },
+        )
+    }
+
+    pub(crate) fn typed_frame<W, T: Send + Sync + 'static>(
+        &self,
+        limits: Limits,
+        decode: impl FnOnce(W) -> io::Result<T> + Send + 'static,
+    ) -> (TypedFrame<W>, FrameSlot<T>) {
+        let (store, slot) = self.slot();
+        let frame = TypedFrame {
+            limits,
+            round: self.clone(),
+            deliver: Box::new(move |wire| store(decode(wire)?)),
+        };
+        (frame, slot)
+    }
+
+    fn receiver(
+        &self,
+        max_bytes: usize,
+        decode: impl FnOnce(&mut dyn BufRead, usize) -> io::Result<()> + Send + 'static,
+    ) -> ReceiveFrame {
+        ReceiveFrame {
+            max_bytes,
+            round: self.0.clone(),
+            decode: Box::new(decode),
+        }
+    }
+
+    #[cfg(test)]
+    fn frame<T: Send + Sync + 'static>(
         &self,
         max_bytes: usize,
         decode: impl FnOnce(&mut dyn BufRead, usize) -> io::Result<T> + Send + 'static,
     ) -> (ReceiveFrame, FrameSlot<T>) {
-        let value = Arc::new(OnceLock::new());
-        let destination = Arc::clone(&value);
-        let decode = Box::new(move |input: &mut dyn BufRead, encoded_len: usize| {
-            let mut limited = input.take(encoded_len as u64);
-            let result = decode(&mut limited, encoded_len)?;
-            if limited.limit() != 0 {
-                if limited.fill_buf()?.is_empty() {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
-                return Err(invalid("decoder left unread bytes in frame"));
-            }
-            if !limited.into_inner().fill_buf()?.is_empty() {
-                return Err(invalid("frame exceeds its declared length"));
-            }
-            destination
-                .set(result)
-                .map_err(|_| invalid("duplicate frame"))
-        });
+        let (store, slot) = self.slot();
         (
-            ReceiveFrame {
-                max_bytes,
-                round: Arc::clone(&self.0),
-                decode,
-            },
-            FrameSlot {
-                value,
-                round: Arc::clone(&self.0),
-            },
+            self.receiver(max_bytes, move |input, len| store(decode(input, len)?)),
+            slot,
         )
+    }
+}
+
+// Only the two outer wire types (Noise bytes and encrypted fragment lists)
+// cross the transport boundary. Inner protocol values share one decoder.
+pub(crate) trait WireValue:
+    Default + Serialize + DeserializeOwned + Clone + Send + Sync + 'static
+{
+}
+impl<T: Default + Serialize + DeserializeOwned + Clone + Send + Sync + 'static> WireValue for T {}
+
+pub(crate) struct TypedFrame<W> {
+    limits: Limits,
+    round: RoundBudget,
+    deliver: Box<dyn FnOnce(W) -> io::Result<()> + Send>,
+}
+
+pub(crate) trait FrameTransport: Send {
+    type Carrier: TrMessenger;
+    fn carrier(&mut self) -> &mut Self::Carrier;
+    fn register_typed<W: WireValue>(
+        &mut self,
+        frame: TypedFrame<W>,
+        sid: &str,
+        topic: &str,
+        src: usize,
+        dst: usize,
+        seq: usize,
+    );
+    async fn exchange_frames(&mut self) -> io::Result<()>;
+}
+
+impl<M: BoundedMessenger> FrameTransport for M {
+    type Carrier = M::Transport;
+
+    fn carrier(&mut self) -> &mut Self::Carrier {
+        self.transport()
+    }
+
+    fn register_typed<W: WireValue>(
+        &mut self,
+        frame: TypedFrame<W>,
+        sid: &str,
+        topic: &str,
+        src: usize,
+        dst: usize,
+        seq: usize,
+    ) {
+        let TypedFrame {
+            limits,
+            round,
+            deliver,
+        } = frame;
+        let raw = round.receiver(limits.bytes, move |reader, len| {
+            let wire = wire_pickle::decode(
+                reader,
+                Limits {
+                    bytes: len,
+                    ..limits
+                },
+            )?;
+            deliver(wire)
+        });
+        self.register_recv_frame(raw, sid, topic, src, dst, seq);
+    }
+
+    async fn exchange_frames(&mut self) -> io::Result<()> {
+        self.transport().exchange().await.map_err(io::Error::other)
     }
 }
 
@@ -161,25 +283,20 @@ impl ReceiveFrame {
     /// delimit its current frame so the EOF check cannot read into the next one.
     /// A failed frame invalidates the round and its previously completed slots.
     pub fn read_from(self, encoded_len: usize, mut input: impl BufRead) -> io::Result<()> {
-        self.round.check()?;
-        let result = if encoded_len > self.max_bytes {
-            Err(invalid("receive frame exceeds byte limit"))
-        } else if self
-            .round
-            .remaining
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
-                remaining.checked_sub(encoded_len)
-            })
-            .is_err()
-        {
-            Err(invalid("receive round exceeds byte limit"))
-        } else {
-            (self.decode)(&mut input, encoded_len)
-        };
-        if result.is_err() {
-            self.round.failed.store(true, Ordering::Release);
-        }
-        result
+        self.round.run(self.max_bytes, Ok(encoded_len), || {
+            let mut limited = (&mut input).take(encoded_len as u64);
+            (self.decode)(&mut limited, encoded_len)?;
+            if limited.limit() != 0 {
+                if limited.fill_buf()?.is_empty() {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                return Err(invalid("decoder left unread bytes in frame"));
+            }
+            if !input.fill_buf()?.is_empty() {
+                return Err(invalid("frame exceeds its declared length"));
+            }
+            Ok(())
+        })
     }
 }
 

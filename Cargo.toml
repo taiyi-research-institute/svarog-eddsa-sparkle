@@ -1,6 +1,6 @@
 [package]
 name = "svarog-eddsa-sparkle"
-version = "0.2.0"
+version = "0.1.5"
 edition = "2024"
 description = "Sparkle threshold EdDSA with distributed key generation, batch signing, and share rotation."
 repository = "https://github.com/taiyi-research-institute/svarog-eddsa-sparkle"

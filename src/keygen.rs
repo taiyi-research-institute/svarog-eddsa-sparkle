@@ -67,8 +67,43 @@ pub(super) fn commitment_view_digest(
     hash.finalize().into()
 }
 
+/// Generate a key and one share per participant. The transport controls buffering of incoming messages.
 pub async fn keygen(
+    chan: impl TrMessenger,
+    sid: String,
+    players: HashSet<usize>,
+    i: usize,
+    th: usize,
+    imported_ui: Option<Integer>,
+    chain_code: Option<[u8; 32]>,
+) -> Resultat<Keystore<Curve25519>> {
+    keygen_with_transport(
+        crate::receive::Legacy::new(chan),
+        sid,
+        players,
+        i,
+        th,
+        imported_ui,
+        chain_code,
+    )
+    .await
+}
+
+/// Generate a key and one share per participant. The transport applies protocol limits before buffering a frame.
+pub async fn keygen_bounded(
     chan: impl BoundedMessenger,
+    sid: String,
+    players: HashSet<usize>,
+    i: usize,
+    th: usize,
+    imported_ui: Option<Integer>,
+    chain_code: Option<[u8; 32]>,
+) -> Resultat<Keystore<Curve25519>> {
+    keygen_with_transport(chan, sid, players, i, th, imported_ui, chain_code).await
+}
+
+async fn keygen_with_transport(
+    chan: impl crate::receive::FrameTransport,
     sid: String,
     players: HashSet<usize>,
     i: usize,

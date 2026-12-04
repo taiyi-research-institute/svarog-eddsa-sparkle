@@ -38,8 +38,40 @@ pub(super) fn encode_signers(signers: &HashSet<usize>) -> Vec<u8> {
         .collect()
 }
 
+/// Sign a batch of messages with the selected shares. The transport controls buffering of incoming messages.
 pub async fn sign_batch(
+    chan: impl TrMessenger,
+    sid: String,
+    signers: HashSet<usize>,
+    keystore: &Keystore<Curve25519>,
+    offsets: Vec<Scalar>,
+    msgs: Vec<Vec<u8>>,
+) -> Resultat<Vec<Signature>> {
+    sign_batch_with_transport(
+        crate::receive::Legacy::new(chan),
+        sid,
+        signers,
+        keystore,
+        offsets,
+        msgs,
+    )
+    .await
+}
+
+/// Sign a batch of messages with the selected shares. The transport applies protocol limits before buffering a frame.
+pub async fn sign_batch_bounded(
     chan: impl BoundedMessenger,
+    sid: String,
+    signers: HashSet<usize>,
+    keystore: &Keystore<Curve25519>,
+    offsets: Vec<Scalar>,
+    msgs: Vec<Vec<u8>>,
+) -> Resultat<Vec<Signature>> {
+    sign_batch_with_transport(chan, sid, signers, keystore, offsets, msgs).await
+}
+
+async fn sign_batch_with_transport(
+    chan: impl crate::receive::FrameTransport,
     sid: String,
     signers: HashSet<usize>,
     keystore: &Keystore<Curve25519>,

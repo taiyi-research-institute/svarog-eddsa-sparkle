@@ -50,8 +50,40 @@ impl Drop for SecretSplit {
     }
 }
 
+/// Rotate the shares of an existing key. The transport controls buffering of incoming messages.
 pub async fn reshare(
+    chan: impl TrMessenger,
+    sid: String,
+    new_players: HashSet<usize>,
+    i: usize,
+    th: usize,
+    old_keystore: Option<&Keystore<Curve25519>>,
+) -> Resultat<Keystore<Curve25519>> {
+    reshare_with_transport(
+        crate::receive::Legacy::new(chan),
+        sid,
+        new_players,
+        i,
+        th,
+        old_keystore,
+    )
+    .await
+}
+
+/// Rotate the shares of an existing key. The transport applies protocol limits before buffering a frame.
+pub async fn reshare_bounded(
     chan: impl BoundedMessenger,
+    sid: String,
+    new_players: HashSet<usize>,
+    i: usize,
+    th: usize,
+    old_keystore: Option<&Keystore<Curve25519>>,
+) -> Resultat<Keystore<Curve25519>> {
+    reshare_with_transport(chan, sid, new_players, i, th, old_keystore).await
+}
+
+async fn reshare_with_transport(
+    chan: impl crate::receive::FrameTransport,
     sid: String,
     new_players: HashSet<usize>,
     i: usize,

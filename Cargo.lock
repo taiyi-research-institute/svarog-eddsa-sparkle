@@ -911,7 +911,7 @@ dependencies = [
 
 [[package]]
 name = "svarog-eddsa-sparkle"
-version = "0.2.0"
+version = "0.1.5"
 dependencies = [
  "aes-gcm",
  "blake2",

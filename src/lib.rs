@@ -4,7 +4,7 @@
 //! * [`sign_batch`] - Sparkle 3-round signing, N messages per batch.
 //! * [`reshare`] - share rotation using a quorum of existing shares.
 //!
-//! Messaging via [`BoundedMessenger`]; errors via [`erreur::Resultat`].
+//! Messaging uses [`curve_abstract::TrMessenger`]. For transport-enforced receive limits, see [`bounded`].
 
 #![allow(nonstandard_style)]
 
@@ -38,6 +38,13 @@ pub use sign::{Signature, sign_batch};
 
 mod reshare;
 pub use reshare::reshare;
+
+/// Protocol entry points for transports that enforce per-frame and per-round receive limits.
+pub mod bounded {
+    pub use crate::keygen::keygen_bounded as keygen;
+    pub use crate::reshare::reshare_bounded as reshare;
+    pub use crate::sign::sign_batch_bounded as sign_batch;
+}
 
 pub type Keystore = svarog_lagrange::Keystore<svarog_curve25519::Curve25519>;
 

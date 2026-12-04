@@ -1,5 +1,7 @@
 //! 端到端集成测试: keygen + sign_batch + reshare.
 
+mod messenger_compat;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 

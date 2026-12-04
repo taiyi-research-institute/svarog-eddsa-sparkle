@@ -10,9 +10,8 @@
 
 mod frame_limits;
 
-use crate::BoundedMessenger;
 use crate::plaintext::Plaintext;
-use crate::receive::RoundBudget;
+use crate::receive::{FrameTransport, RoundBudget};
 use crate::wire_pickle::{self, Limits};
 use curve_abstract::TrMessenger;
 use frame_limits::{frame_limits, handshake_limits};
@@ -67,7 +66,7 @@ struct Fragment {
     #[serde(with = "serde_bytes")]
     ciphertext: Vec<u8>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct WireMessage {
     fragments: Vec<Fragment>,
 }
@@ -108,7 +107,7 @@ impl<T> ReceiveDestination<T> {
 type Commit = Box<dyn FnOnce() + Send>;
 type PrepareCommit = Box<dyn FnOnce() -> Result<Commit, SecureError> + Send>;
 
-pub(crate) struct SecureMessenger<M: BoundedMessenger> {
+pub(crate) struct SecureMessenger<M: FrameTransport> {
     inner: M,
     sid: String,
     me: usize,
@@ -121,7 +120,7 @@ pub(crate) struct SecureMessenger<M: BoundedMessenger> {
     sent_keys: HashSet<Address>,
     error: Option<SecureError>,
 }
-impl<M: BoundedMessenger> SecureMessenger<M> {
+impl<M: FrameTransport> SecureMessenger<M> {
     pub(crate) async fn establish(
         inner: M,
         sid: &str,
@@ -164,24 +163,16 @@ impl<M: BoundedMessenger> SecureMessenger<M> {
                 let n = state.write_message(&[], &mut buf).map_err(err)?;
                 buf.truncate(n);
                 inner
-                    .transport()
+                    .carrier()
                     .register_send(&buf, sid, HANDSHAKE_1, me, peer, 0);
             } else {
                 let limits = handshake_limits(false);
-                let (frame, slot) = first_round.frame(limits.bytes, move |reader, len| {
-                    wire_pickle::decode::<Vec<u8>>(
-                        reader,
-                        Limits {
-                            bytes: len,
-                            ..limits
-                        },
-                    )
-                });
-                inner.register_recv_frame(frame, sid, HANDSHAKE_1, peer, me, 0);
+                let (frame, slot) = first_round.typed_frame(limits, Ok::<Vec<u8>, _>);
+                inner.register_typed(frame, sid, HANDSHAKE_1, peer, me, 0);
                 incoming.insert(peer, slot);
             }
         }
-        inner.transport().exchange().await.map_err(err)?;
+        inner.exchange_frames().await.map_err(err)?;
         let second_round = RoundBudget::new(MAX_WIRE);
         for (&peer, state) in &mut states {
             if me > peer {
@@ -199,24 +190,16 @@ impl<M: BoundedMessenger> SecureMessenger<M> {
                 let n = state.write_message(&[], &mut buf).map_err(err)?;
                 buf.truncate(n);
                 inner
-                    .transport()
+                    .carrier()
                     .register_send(&buf, sid, HANDSHAKE_2, me, peer, 0);
             } else {
                 let limits = handshake_limits(true);
-                let (frame, slot) = second_round.frame(limits.bytes, move |reader, len| {
-                    wire_pickle::decode::<Vec<u8>>(
-                        reader,
-                        Limits {
-                            bytes: len,
-                            ..limits
-                        },
-                    )
-                });
-                inner.register_recv_frame(frame, sid, HANDSHAKE_2, peer, me, 0);
+                let (frame, slot) = second_round.typed_frame(limits, Ok::<Vec<u8>, _>);
+                inner.register_typed(frame, sid, HANDSHAKE_2, peer, me, 0);
                 incoming.insert(peer, slot);
             }
         }
-        inner.transport().exchange().await.map_err(err)?;
+        inner.exchange_frames().await.map_err(err)?;
         let mut peers = HashMap::new();
         for (peer, mut state) in states {
             if me < peer {
@@ -354,8 +337,7 @@ impl<M: BoundedMessenger> SecureMessenger<M> {
         self.error = Some(err("secure exchange was interrupted"));
         let result = self
             .inner
-            .transport()
-            .exchange()
+            .exchange_frames()
             .await
             .map_err(err)
             .and_then(|()| self.finish_receives());
@@ -485,7 +467,7 @@ impl Read for FragmentReader<'_> {
     }
 }
 
-impl<M: BoundedMessenger> TrMessenger for SecureMessenger<M> {
+impl<M: FrameTransport> TrMessenger for SecureMessenger<M> {
     type Err = SecureError;
     fn register_send<T>(
         &mut self,
@@ -538,7 +520,7 @@ impl<M: BoundedMessenger> TrMessenger for SecureMessenger<M> {
             match self.seal(&address, receiver, &bytes) {
                 Ok(wire) => {
                     self.inner
-                        .transport()
+                        .carrier()
                         .register_send(&wire, sid, &route, src, receiver, seq);
                 }
                 Err(e) => {
@@ -587,14 +569,7 @@ impl<M: BoundedMessenger> TrMessenger for SecureMessenger<M> {
             return self;
         };
         let message_limits = self.message_limits;
-        let (frame, slot) = self.round.frame(wire_limits.bytes, move |reader, len| {
-            let wire = wire_pickle::decode(
-                reader,
-                Limits {
-                    bytes: len,
-                    ..wire_limits
-                },
-            )?;
+        let (frame, slot) = self.round.typed_frame(wire_limits, move |wire| {
             let read = || {
                 let mut input = FragmentReader::new(&addr, peer, wire).map_err(io::Error::other)?;
                 wire_pickle::decode::<T>(&mut input, message_limits)
@@ -620,7 +595,7 @@ impl<M: BoundedMessenger> TrMessenger for SecureMessenger<M> {
             topic
         );
         self.inner
-            .register_recv_frame(frame, sid, &route, src, self.me, seq);
+            .register_typed(frame, sid, &route, src, self.me, seq);
         let dest = ReceiveDestination(out);
         self.pending.push(Box::new(move || {
             let value = slot.take().map_err(err)?;
