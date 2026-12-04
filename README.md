@@ -10,12 +10,18 @@
 
 ```toml
 [dependencies]
-svarog-eddsa-sparkle = "0.1.5"
+svarog-eddsa-sparkle = "0.2.1"
 ```
 
 接口从 crate 根导出，具体参数和返回值见 API 文档。
 曲线、标量及 Shamir 份额操作使用 crates.io 上的 Svarog 代数库。
 调用方负责参与方配置、会话编号与通信编排。
+
+### 从旧版本升级
+
+`0.2.1` 使用 `svarog-curve25519 0.2.0` 的恒时标量求逆。签名和 Noise 通信共用 `curve25519-dalek 5.1.0`。业务若直接依赖 `svarog-curve25519` 来构造签名偏移量、读写点或声明密钥类型，请一并升到 `0.2.0`。
+
+从 `0.1.5` 升级时，可以直接读取原先保存的密钥份额。原有 `TrMessenger` 继续使用根模块的三个入口，有界接收继续使用 `bounded` 模块。曾固定使用已撤回的 `0.2.0` 且传入 `BoundedMessenger` 的调用方，请改用 `bounded::keygen`、`bounded::sign_batch` 和 `bounded::reshare`。
 
 ## 通信加密
 
@@ -57,7 +63,7 @@ let chan = with_bounded_receives(client, |client, frame, sid, topic, src, dst, s
 
 ## 发布检查
 
-`0.1.5` 的源码以 `main` 上的 `v0.1.5` 标签为准。
+`0.2.1` 的源码以 `main` 上的 `v0.2.1` 标签为准。
 检查脚本依次执行格式检查、测试、Clippy、文档构建、打包与发布预演，任一步失败都会停止。
 依赖使用根目录的 `Cargo.lock`，测试使用四个并行测试线程。
 
@@ -76,7 +82,7 @@ scripts/prepublish.sh --allow-dirty
 ## 正式发布
 
 将发布准备修改提交到 `main`，在干净工作区重跑默认检查。
-核对最终提交与 `v0.1.5` 标签一致后，执行 `cargo publish --locked` 上传。
+核对最终提交与 `v0.2.1` 标签一致后，执行 `cargo publish --locked` 上传。
 发布完成后，将对应提交和标签推送到远端，确保源码可追溯。
 
 ## 许可证

@@ -6,8 +6,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{collections::HashMap, sync::Arc};
 
-use blake2::Blake2bVar;
-use blake2::digest::{Update, VariableOutput};
+use blake2::{Blake2b128, Digest};
 use curve_abstract::TrMessenger;
 use dashmap::DashMap;
 use erreur::*;
@@ -142,15 +141,13 @@ impl BoundedMessenger for ToyMessenger {
 }
 
 pub(super) fn index(sid: &str, topic: &str, src: usize, dst: usize, seq: usize) -> u128 {
-    let mut hasher = Blake2bVar::new(16).unwrap();
+    let mut hasher = Blake2b128::new();
     hasher.update(sid.as_bytes());
     hasher.update(b"|");
     hasher.update(topic.as_bytes());
     hasher.update(b"|");
-    hasher.update(&src.to_le_bytes());
-    hasher.update(&dst.to_le_bytes());
-    hasher.update(&seq.to_le_bytes());
-    let mut buf = [0u8; 16];
-    hasher.finalize_variable(&mut buf).unwrap();
-    u128::from_le_bytes(buf)
+    hasher.update(src.to_le_bytes());
+    hasher.update(dst.to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    u128::from_le_bytes(hasher.finalize().into())
 }

@@ -1,6 +1,5 @@
-use blake2::Blake2b512;
+use blake2::{Blake2b512, Digest};
 use curve_abstract::*;
-use digest::Digest;
 use erreur::*;
 use serde::{Deserialize, Serialize};
 

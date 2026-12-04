@@ -2,8 +2,7 @@ use aes_gcm::{
     Aes256Gcm, Key, KeyInit, Nonce,
     aead::{Aead, Payload},
 };
-use blake2::Blake2b512;
-use digest::Digest;
+use blake2::{Blake2b512, Digest};
 use erreur::*;
 use serde::{Deserialize, Serialize};
 
