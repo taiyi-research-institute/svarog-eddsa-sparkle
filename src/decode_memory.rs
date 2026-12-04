@@ -1,4 +1,4 @@
-//! Test-only accounting of Rust heap requests inside a synchronous receive/decode.
+//! Test-only accounting of Rust heap requests during receive/decode or a full signing batch.
 //! Keep allocator events outside the measured allocations by disabling the hook
 //! while it updates its own trace. No tracing during normal tests or signing.
 use std::{
@@ -35,6 +35,29 @@ impl Trace {
             self.ends_live[id] = false;
             self.events.push((id, -(size as isize)));
         }
+    }
+
+    fn while_active<T>(&mut self, operation: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ACTIVE_TRACE.set(null_mut());
+            }
+        }
+
+        assert!(ACTIVE_TRACE.replace(self).is_null());
+        let _reset = Reset;
+        operation()
+    }
+
+    fn peak_live_bytes(&self) -> usize {
+        let mut live = 0isize;
+        let mut peak = 0isize;
+        for &(_, delta) in &self.events {
+            live += delta;
+            peak = peak.max(live);
+        }
+        peak as usize
     }
 
     fn peaks(&self) -> (usize, usize) {
@@ -75,7 +98,7 @@ fn record(update: impl FnOnce(&mut Trace)) {
         let trace = active.get();
         if !trace.is_null() {
             active.set(null_mut());
-            // Installed on this thread for the duration of one synchronous call.
+            // Installed on this thread for one decode or the full signing run.
             // Clearing the slot prevents reentry through the trace's own allocations.
             update(unsafe { &mut *trace });
             active.set(trace);
@@ -127,17 +150,8 @@ pub(crate) fn measure_decode<T>(decode: impl FnOnce() -> T) -> T {
     let Some(mut summary) = MEASUREMENTS.get() else {
         return decode();
     };
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            ACTIVE_TRACE.set(null_mut());
-        }
-    }
     let mut trace = Trace::default();
-    assert!(ACTIVE_TRACE.replace(&mut trace).is_null());
-    let reset = Reset;
-    let result = decode();
-    drop(reset);
+    let result = trace.while_active(decode);
     let (temporary, retained) = trace.peaks();
     summary.calls += 1;
     summary.temporary_peak = summary.temporary_peak.max(temporary);
@@ -233,5 +247,45 @@ async fn batch20_decode_memory() {
     println!(
         "batch={BATCH} threshold=2/3 signatures_verified={BATCH} matching_parties=2 decode_calls={} temporary_heap_peak_bytes={} largest_single_decode_retained_bytes={}",
         results.calls, results.temporary_peak, results.largest_retained_result
+    );
+}
+
+#[test]
+#[ignore = "tracks live Rust heap allocations across both signers for a 20-message batch"]
+fn batch20_signing_peak() {
+    const BATCH: usize = 20;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let keys = runtime.block_on(crate::tests::run_keygen(HashSet::from([1, 2, 3]), 2));
+    let messages: Vec<_> = (1..=BATCH).map(|i| vec![i as u8; 32]).collect();
+    let db = Arc::new(DashMap::new());
+    let sign = |key| {
+        crate::sign_batch(
+            ToyMessenger::new(db.clone()),
+            "heap-peak/sign".into(),
+            HashSet::from([1, 3]),
+            key,
+            vec![Scalar::default(); BATCH],
+            messages.clone(),
+        )
+    };
+    let first = sign(&keys[0]);
+    let third = sign(&keys[2]);
+    let mut trace = Trace::default();
+    // Track the whole session on one thread, including transport and runtime.
+    // Setup, output checks and the trace's own allocations are excluded.
+    let (a, b) = trace.while_active(|| runtime.block_on(async { tokio::join!(first, third) }));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a, b);
+    assert_eq!(a.len(), BATCH);
+    let pk = keys[0].public_key();
+    for (signature, message) in a.iter().zip(messages) {
+        signature.verify(&pk, &message).unwrap();
+    }
+    println!(
+        "batch={BATCH} threshold=2/3 signing_peak_live_bytes={}",
+        trace.peak_live_bytes()
     );
 }

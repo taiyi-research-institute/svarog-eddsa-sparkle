@@ -1,22 +1,24 @@
 //! Threshold EdDSA MPC keygen (Curve25519).
 //!
 //! Stages:
-//! 1. [FiX]      Broadcast Feldman commitments $F_i(X) = (g f_i)_0, \ldots, (g f_i)_{t-1}$.
-//! 2. [FiX_digest] Confirm that all players received the same commitment table.
+//! 1. Commit to each Feldman coefficient vector with a fresh secret salt.
+//! 2. Confirm the same commitment table, then reveal and verify the salted openings.
 //! 3. [xij_ct]   DH-AES encrypted share exchange $f_i(j)$. Verify via Feldman on receipt.
-//! 4. [xi_proof] DLog proof for own final share $x_i$, mutually verified.
+//! 4. [xi_proof] Verify final share proofs and confirm the root public key and chain code.
 //!
 //! Output: `svarog_lagrange::Keystore<Curve25519>`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use curve_abstract::{TrCurve, TrMessenger, TrPoint as _, TrScalar as _};
 use erreur::*;
 use rug::{Integer, integer::Order};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use svarog_curve25519::{Curve25519, Point};
 use svarog_lagrange::{Keystore, VerifiableSecretSharing};
 
+use crate::BoundedMessenger;
 use crate::aes::{AEAD, aes_decrypt, aes_encrypt};
 use crate::dlog_proof::{DLogProof, dlog_prove, dlog_verify};
 use crate::make_map;
@@ -24,31 +26,49 @@ use crate::rng::fill_random;
 use crate::secure_messenger::SecureMessenger;
 use crate::validate_public_key;
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct FinalShareConfirmation {
+    proof: DLogProof<Curve25519>,
+    key_digest: [u8; 32],
+}
+
+pub(super) fn contribution_digest(
+    sid: &str,
+    player: usize,
+    salt: &[u8; 32],
+    coefficients: &[Point],
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"svarog-eddsa-sparkle/keygen/FiX/commit/v2");
+    hash.update((sid.len() as u64).to_be_bytes());
+    hash.update(sid.as_bytes());
+    hash.update((player as u64).to_be_bytes());
+    hash.update(salt);
+    for point in coefficients {
+        hash.update(point.to_bytes());
+    }
+    hash.finalize().into()
+}
+
 pub(super) fn commitment_view_digest(
     sid: &str,
     threshold: usize,
-    commitments: &HashMap<usize, Vec<Point>>,
+    commitments: &BTreeMap<usize, [u8; 32]>,
 ) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(b"svarog-eddsa-sparkle/keygen/FiX/v1");
+    hash.update(b"svarog-eddsa-sparkle/keygen/FiX/view/v2");
     hash.update((sid.len() as u64).to_be_bytes());
     hash.update(sid.as_bytes());
     hash.update((threshold as u64).to_be_bytes());
-    hash.update((commitments.len() as u64).to_be_bytes());
-    let mut rows: Vec<_> = commitments.iter().collect();
-    rows.sort_unstable_by_key(|&(player, _)| *player);
-    for (&player, coefficients) in rows {
+    for (&player, digest) in commitments {
         hash.update((player as u64).to_be_bytes());
-        hash.update((coefficients.len() as u64).to_be_bytes());
-        for point in coefficients {
-            hash.update(point.to_bytes());
-        }
+        hash.update(digest);
     }
     hash.finalize().into()
 }
 
 pub async fn keygen(
-    chan: impl TrMessenger,
+    chan: impl BoundedMessenger,
     sid: String,
     players: HashSet<usize>,
     i: usize,
@@ -61,7 +81,12 @@ pub async fn keygen(
         "InvalidArgument",
         format!("keygen: party {} not in players", i)
     );
-    let chan = SecureMessenger::establish(chan, &sid, &players, i)
+    assert_throw!(
+        (1..=players.len()).contains(&th),
+        "InvalidThreshold",
+        format!("keygen: threshold {th} must be in 1..={}", players.len())
+    );
+    let chan = SecureMessenger::establish(chan, &sid, &players, i, th)
         .await
         .catch("SecureChannelFailed", "keygen")?;
     keygen_inner(chan, sid, players, i, th, imported_ui, chain_code).await
@@ -92,37 +117,35 @@ pub(crate) async fn keygen_inner(
     let ui_original = match &imported_ui {
         None => {
             let mut num = [0u8; 32];
-            fill_random(&mut num);
-            Integer::from_digits(&num, Order::Msf)
+            loop {
+                fill_random(&mut num);
+                num[0] &= 0x1f; // The subgroup order is 253 bits.
+                let candidate = Integer::from_digits(&num, Order::Msf);
+                if &candidate < Curve25519::curve_order() {
+                    break candidate;
+                }
+            }
         }
         Some(val) => val.clone(),
     };
     let ui = <Curve25519 as TrCurve>::ScalarT::new_from_int(&ui_original);
     let (_fiX, FiX, xij_send) = Curve25519::generate_shares(&ui, &players, th);
 
-    let mut FjX_recv = make_map!(&players, Vec::<<Curve25519 as TrCurve>::PointT>::new());
-    for j in &others {
-        let FjX = FjX_recv.get_mut(j).unwrap();
-        let _ = chan.register_send(&FiX, &sid, "FiX", i, *j, 0);
-        let _ = chan.register_recv(FjX, &sid, "FiX", *j, i, 0);
+    let mut salt = [0u8; 32];
+    fill_random(&mut salt);
+    let local_commitment = contribution_digest(&sid, i, &salt, &FiX);
+    let mut commitments: BTreeMap<_, _> = others.iter().map(|&j| (j, [0u8; 32])).collect();
+    for (&j, received) in &mut commitments {
+        chan.register_send(&local_commitment, &sid, "FiX_commit", i, j, 0);
+        chan.register_recv(received, &sid, "FiX_commit", j, i, 0);
     }
     chan.exchange()
         .await
-        .catch("ExchangeFailed", "keygen stage: FiX")?;
-    for j in &others {
-        let FjX = &FjX_recv[j];
-        // https://blog.trailofbits.com/2024/02/20/breaking-the-shared-key-in-threshold-signature-schemes/
-        assert_throw!(
-            FjX.len() == th,
-            "InvalidPolyCommitLen",
-            format!("keygen: peer {} sent FjX of wrong length", j)
-        );
-    }
-    let _ = FjX_recv.insert(i, FiX);
-    let vss_scheme = FjX_recv;
+        .catch("ExchangeFailed", "keygen stage: FiX_commit")?;
+    commitments.insert(i, local_commitment);
 
-    // Compare the full table over the authenticated peer channels before releasing shares.
-    let digest = commitment_view_digest(&sid, th, &vss_scheme);
+    // Compare the full table over the authenticated peer channels before revealing any coefficient points.
+    let digest = commitment_view_digest(&sid, th, &commitments);
     let mut peer_digests = make_map!(&others, [0u8; 32]);
     for (&j, received) in &mut peer_digests {
         chan.register_send(&digest, &sid, "FiX_digest", i, j, 0);
@@ -138,6 +161,35 @@ pub(crate) async fn keygen_inner(
             format!("keygen: commitment table digest differs from peer {}", j)
         );
     }
+
+    let mut FjX_recv = make_map!(&players, Vec::<<Curve25519 as TrCurve>::PointT>::new());
+    let mut salts = make_map!(&others, [0u8; 32]);
+    for j in &others {
+        let FjX = FjX_recv.get_mut(j).unwrap();
+        chan.register_send(&salt, &sid, "FiX_salt", i, *j, 0);
+        chan.register_recv(salts.get_mut(j).unwrap(), &sid, "FiX_salt", *j, i, 0);
+        let _ = chan.register_send(&FiX, &sid, "FiX", i, *j, 0);
+        let _ = chan.register_recv(FjX, &sid, "FiX", *j, i, 0);
+    }
+    chan.exchange()
+        .await
+        .catch("ExchangeFailed", "keygen stage: FiX")?;
+    for j in &others {
+        let FjX = &FjX_recv[j];
+        // https://blog.trailofbits.com/2024/02/20/breaking-the-shared-key-in-threshold-signature-schemes/
+        assert_throw!(
+            FjX.len() == th,
+            "InvalidPolyCommitLen",
+            format!("keygen: peer {} sent FjX of wrong length", j)
+        );
+        assert_throw!(
+            contribution_digest(&sid, *j, &salts[j], FjX) == commitments[j],
+            "InvalidContributionOpening",
+            format!("keygen: opening differs from the commitment of player {j}")
+        );
+    }
+    let _ = FjX_recv.insert(i, FiX);
+    let vss_scheme = FjX_recv;
 
     let mut pk = Curve25519::identity().clone();
     for j in &players {
@@ -188,28 +240,38 @@ pub(crate) async fn keygen_inner(
     }
     drop(xji_ct_recv_map);
 
-    // ===== [xi_proof] mutual DLog proof verification =====
-    let (_, xi_proof) = dlog_prove::<Curve25519>(&xi);
-    let mut xj_proof_recv = make_map!(&others, DLogProof::<Curve25519>::default());
-    for j in &others {
-        let xj_proof = xj_proof_recv.get_mut(j).unwrap();
-        let _ = chan.register_send(&xi_proof, &sid, "xi_proof", i, *j, 0);
-        let _ = chan.register_recv(xj_proof, &sid, "xi_proof", *j, i, 0);
+    // ===== [xi_proof] final share proof and agreement on the extended public key =====
+    let pk_bytes = pk.to_bytes();
+    let chain_code =
+        chain_code.unwrap_or_else(|| Sha512::digest(&pk_bytes)[..32].try_into().unwrap());
+    let key_digest = Sha256::new()
+        .chain_update(b"svarog-eddsa-sparkle/keygen/extended-public-key/v1")
+        .chain_update((sid.len() as u64).to_be_bytes())
+        .chain_update(sid.as_bytes())
+        .chain_update(&pk_bytes)
+        .chain_update(chain_code)
+        .finalize()
+        .into();
+    let (_, proof) = dlog_prove::<Curve25519>(&xi);
+    let confirmation = FinalShareConfirmation { proof, key_digest };
+    let mut confirmations = make_map!(&others, FinalShareConfirmation::default());
+    for (&j, received) in &mut confirmations {
+        chan.register_send(&confirmation, &sid, "xi_proof", i, j, 0);
+        chan.register_recv(received, &sid, "xi_proof", j, i, 0);
     }
     chan.exchange()
         .await
         .catch("ExchangeFailed", "keygen stage: xi_proof")?;
-    for j in &others {
-        let xj_proof = &xj_proof_recv[j];
-        let xjG = Curve25519::eval_xi_com(*j, &vss_scheme);
-        dlog_verify(xj_proof, &xjG)
+    for (j, received) in confirmations {
+        assert_throw!(
+            received.key_digest == key_digest,
+            "InconsistentKeyMaterial",
+            format!("keygen: peer {j} disagrees on root public key or chain code")
+        );
+        let xjG = Curve25519::eval_xi_com(j, &vss_scheme);
+        dlog_verify(&received.proof, &xjG)
             .catch("InvalidDLogProof", format!("keygen: dishonest peer {}", j))?;
     }
-
-    let chain_code = match chain_code {
-        Some(val) => val,
-        None => Sha512::digest(pk.to_bytes())[..32].try_into().unwrap(),
-    };
 
     Ok(Keystore {
         i,
@@ -220,3 +282,6 @@ pub(crate) async fn keygen_inner(
         aux: vec![],
     })
 }
+
+#[cfg(test)]
+mod chain_code_tests;

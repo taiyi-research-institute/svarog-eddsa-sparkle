@@ -8,6 +8,7 @@ use serde::de::{
 };
 use std::fmt;
 use std::io::{self, BufRead};
+use zeroize::Zeroizing;
 
 #[cfg(test)]
 mod record_tests;
@@ -31,17 +32,9 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 impl de::Error for Error {
-    fn custom<T: fmt::Display>(message: T) -> Self {
-        // Serde may quote a field name supplied by the peer. Cap the diagnostic
-        // at its source instead of allocating its entire formatted contents.
-        let mut buf = [0u8; 256];
-        let mut preview = io::Cursor::new(buf.as_mut_slice());
-        let _ = io::Write::write_fmt(&mut preview, format_args!("{message}"));
-        let len = preview.position() as usize;
-        Error(io::Error::new(
-            io::ErrorKind::InvalidData,
-            String::from_utf8_lossy(&buf[..len]).into_owned(),
-        ))
+    fn custom<T: fmt::Display>(_: T) -> Self {
+        // Serde's diagnostic can quote the plaintext supplied by the peer.
+        invalid("invalid value in pickle")
     }
 }
 impl From<io::Error> for Error {
@@ -63,7 +56,7 @@ pub(crate) fn decode<T: DeserializeOwned>(
         // Independent of reusable parser scratch. Allow modest fixed overhead
         // for short messages, then two materialization bytes per wire-budget byte.
         materialization_left: limits.bytes.saturating_mul(2).saturating_add(1024),
-        replay: Vec::new(),
+        replay: Zeroizing::default(),
         offset: 0,
         tuple_sibling: false,
     };
@@ -87,7 +80,7 @@ struct Parser<'a> {
     materialization_left: usize,
     // Only used for a MARK that could start a neighbouring tuple. Ordinarily
     // nested records and their fields are consumed directly from the fragment reader.
-    replay: Vec<u8>,
+    replay: Zeroizing<Vec<u8>>,
     offset: usize,
     tuple_sibling: bool,
 }
@@ -109,7 +102,7 @@ impl Parser<'_> {
         dst[..n].copy_from_slice(&buffered[..n]);
         self.offset += n;
         if self.offset == self.replay.len() && self.offset != 0 {
-            self.replay = Vec::new();
+            self.replay = Zeroizing::default();
             self.offset = 0;
         }
         let fresh = &mut dst[n..];
@@ -164,7 +157,7 @@ impl Parser<'_> {
         self.remaining.depth += 1;
         result
     }
-    fn blob(&mut self, len: usize) -> Result<Vec<u8>> {
+    fn with_blob<T>(&mut self, len: usize, visit: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
         if len
             > self
                 .remaining
@@ -177,13 +170,23 @@ impl Parser<'_> {
             return Err(invalid("pickle byte budget exceeded"));
         }
         self.materialize(len)?;
-        let mut bytes = Vec::new();
+        if self.offset == self.replay.len() {
+            let chunk = self.reader.fill_buf()?;
+            if let Some(bytes) = chunk.get(..len) {
+                let value = visit(bytes)?;
+                self.reader.consume(len);
+                self.remaining.bytes -= len;
+                return Ok(value);
+            }
+        }
+        // A value spanning input fragments needs contiguous scratch for Serde.
+        let mut bytes = Zeroizing::new(Vec::new());
         bytes
             .try_reserve_exact(len)
             .map_err(|_| invalid("pickle buffer unavailable"))?;
         bytes.resize(len, 0);
         self.read(&mut bytes)?;
-        Ok(bytes)
+        visit(&bytes)
     }
 
     // An empty list/dict has no terminator. In a heterogeneous tuple or map,
@@ -207,9 +210,13 @@ impl Parser<'_> {
                 let capacity = end
                     .max(self.replay.capacity().saturating_mul(2))
                     .min(self.remaining.scratch);
-                self.replay
-                    .try_reserve_exact(capacity - self.replay.len())
+                // Growing in place can release an old allocation with plaintext in it.
+                let mut replacement = Zeroizing::new(Vec::new());
+                replacement
+                    .try_reserve_exact(capacity)
                     .map_err(|_| invalid("pickle lookahead unavailable"))?;
+                replacement.extend_from_slice(&self.replay);
+                self.replay = replacement;
             }
             let start = self.replay.len();
             self.replay.resize(end, 0);
@@ -352,14 +359,16 @@ impl Parser<'_> {
                 } else {
                     u32::from_le_bytes(self.take()?) as usize
                 };
-                let bytes = self.blob(len)?;
-                if op == b'X' {
-                    visitor.visit_string(
-                        String::from_utf8(bytes).map_err(|_| invalid("invalid pickle UTF-8"))?,
-                    )
-                } else {
-                    visitor.visit_byte_buf(bytes)
-                }
+                self.with_blob(len, |bytes| {
+                    if op == b'X' {
+                        visitor.visit_str(
+                            std::str::from_utf8(bytes)
+                                .map_err(|_| invalid("invalid pickle UTF-8"))?,
+                        )
+                    } else {
+                        visitor.visit_bytes(bytes)
+                    }
+                })
             }
             b']' | b'}' | b'(' | b')' => self.container(op, tuple_len, struct_keys, visitor),
             _ => Err(invalid("unsupported pickle instruction")),
@@ -629,10 +638,10 @@ mod tests {
     }
 
     #[test]
-    fn field_diagnostics_have_a_bounded_length() {
-        use serde::de::Error as _;
-        let err = Error::custom("field".repeat(4096));
-        assert_eq!(err.to_string().len(), 256);
+    fn error_does_not_retain_rejected_plaintext() {
+        let wire = serde_pickle::to_vec(&"private field value", Default::default()).unwrap();
+        let err = decode::<u8>(&mut Cursor::new(&wire), LIMITS).unwrap_err();
+        assert_eq!(err.to_string(), "invalid value in pickle");
     }
     #[test]
     fn boundaries_reject_before_constructing_large_values() {

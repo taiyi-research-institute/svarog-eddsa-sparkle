@@ -8,12 +8,19 @@
 //! exchange lifetime; this private adapter inherits that limitation. Its only
 //! callers must keep every registered destination alive until exchange returns.
 
+mod frame_limits;
+
+use crate::BoundedMessenger;
+use crate::plaintext::Plaintext;
+use crate::receive::RoundBudget;
 use crate::wire_pickle::{self, Limits};
 use curve_abstract::TrMessenger;
+use frame_limits::{frame_limits, handshake_limits};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     io::{self, BufRead, Cursor, Read},
+    sync::{Arc, Mutex},
 };
 
 // NN uses no static identity keys, so neither peer is authenticated.
@@ -65,7 +72,7 @@ struct WireMessage {
     fragments: Vec<Fragment>,
 }
 #[derive(Serialize, Deserialize)]
-struct Payload {
+struct Payload<D> {
     sid: String,
     topic: String,
     src: usize,
@@ -73,8 +80,7 @@ struct Payload {
     seq: usize,
     index: usize,
     total: usize,
-    #[serde(with = "serde_bytes")]
-    data: Vec<u8>,
+    data: D,
 }
 #[derive(Clone, Hash, Eq, PartialEq)]
 struct Address {
@@ -89,45 +95,46 @@ struct Peer {
     next_nonce: u64,
     received: HashSet<u64>,
 }
-type Commit = Box<dyn FnOnce()>;
-type Decode = Box<dyn FnOnce(&mut dyn BufRead, Limits) -> Result<Commit, SecureError>>;
-struct Pending {
-    addr: Address,
-    buf: Box<WireMessage>,
-    decode: Decode,
+struct ReceiveDestination<T>(*mut T);
+// Private protocol callers keep the exclusive destination alive until exchange
+// completes. Moving the assignment to another thread is valid when T is Send.
+unsafe impl<T: Send> Send for ReceiveDestination<T> {}
+impl<T> ReceiveDestination<T> {
+    fn store(self, value: T) {
+        unsafe { *self.0 = value };
+    }
 }
 
-pub(crate) struct SecureMessenger<M: TrMessenger> {
-    // Drop the underlying messenger before the boxed receive buffers it holds.
+type Commit = Box<dyn FnOnce() + Send>;
+type PrepareCommit = Box<dyn FnOnce() -> Result<Commit, SecureError> + Send>;
+
+pub(crate) struct SecureMessenger<M: BoundedMessenger> {
     inner: M,
-    _handshake_buffers: (HashMap<usize, Vec<u8>>, HashMap<usize, Vec<u8>>),
     sid: String,
     me: usize,
-    peers: HashMap<usize, Peer>,
-    pending: Vec<Pending>,
+    peers: HashMap<usize, Arc<Mutex<Peer>>>,
+    threshold: usize,
+    round: RoundBudget,
+    message_limits: Limits,
+    pending: Vec<PrepareCommit>,
     pending_keys: HashSet<Address>,
     sent_keys: HashSet<Address>,
     error: Option<SecureError>,
 }
-// The existing trait permits storing borrowed receive destinations without
-// enforcing their lifetime. All values accepted by register_recv are Send;
-// the private call sites must retain them throughout exchange.
-unsafe impl<M: TrMessenger> Send for SecureMessenger<M> {}
-
-impl<M: TrMessenger> SecureMessenger<M> {
+impl<M: BoundedMessenger> SecureMessenger<M> {
     pub(crate) async fn establish(
         inner: M,
         sid: &str,
         players: &HashSet<usize>,
         me: usize,
+        threshold: usize,
     ) -> Result<Self, SecureError> {
         if !players.contains(&me) || players.contains(&0) || sid.is_empty() {
             return Err(err("invalid secure-session participants or sid"));
         }
         let params: snow::params::NoiseParams = PATTERN.parse().map_err(err)?;
         let mut states = HashMap::new();
-        let mut first = HashMap::<usize, Vec<u8>>::new();
-        let mut second = HashMap::<usize, Vec<u8>>::new();
+        let mut incoming = HashMap::new();
         for &peer in players {
             if peer == me {
                 continue;
@@ -148,65 +155,79 @@ impl<M: TrMessenger> SecureMessenger<M> {
             }
             .map_err(err)?;
             states.insert(peer, state);
-            first.insert(peer, Vec::new());
-            second.insert(peer, Vec::new());
         }
-        // Drop the messenger before handshake receive buffers if setup is
-        // cancelled or fails with registered receives still pending.
         let mut inner = inner;
+        let first_round = RoundBudget::new(MAX_WIRE);
         for (&peer, state) in &mut states {
             if me < peer {
                 let mut buf = vec![0; 256];
                 let n = state.write_message(&[], &mut buf).map_err(err)?;
                 buf.truncate(n);
-                inner.register_send(&buf, sid, HANDSHAKE_1, me, peer, 0);
+                inner
+                    .transport()
+                    .register_send(&buf, sid, HANDSHAKE_1, me, peer, 0);
             } else {
-                inner.register_recv(
-                    first
-                        .get_mut(&peer)
-                        .ok_or_else(|| err("missing handshake buffer"))?,
-                    sid,
-                    HANDSHAKE_1,
-                    peer,
-                    me,
-                    0,
-                );
+                let limits = handshake_limits(false);
+                let (frame, slot) = first_round.frame(limits.bytes, move |reader, len| {
+                    wire_pickle::decode::<Vec<u8>>(
+                        reader,
+                        Limits {
+                            bytes: len,
+                            ..limits
+                        },
+                    )
+                });
+                inner.register_recv_frame(frame, sid, HANDSHAKE_1, peer, me, 0);
+                incoming.insert(peer, slot);
             }
         }
-        inner.exchange().await.map_err(err)?;
+        inner.transport().exchange().await.map_err(err)?;
+        let second_round = RoundBudget::new(MAX_WIRE);
         for (&peer, state) in &mut states {
             if me > peer {
                 let mut buf = vec![0; 256];
                 state
                     .read_message(
-                        first.get(&peer).ok_or_else(|| err("missing handshake"))?,
+                        &incoming
+                            .remove(&peer)
+                            .ok_or_else(|| err("missing handshake"))?
+                            .take()
+                            .map_err(err)?,
                         &mut buf,
                     )
                     .map_err(err)?;
                 let n = state.write_message(&[], &mut buf).map_err(err)?;
                 buf.truncate(n);
-                inner.register_send(&buf, sid, HANDSHAKE_2, me, peer, 0);
+                inner
+                    .transport()
+                    .register_send(&buf, sid, HANDSHAKE_2, me, peer, 0);
             } else {
-                inner.register_recv(
-                    second
-                        .get_mut(&peer)
-                        .ok_or_else(|| err("missing handshake buffer"))?,
-                    sid,
-                    HANDSHAKE_2,
-                    peer,
-                    me,
-                    0,
-                );
+                let limits = handshake_limits(true);
+                let (frame, slot) = second_round.frame(limits.bytes, move |reader, len| {
+                    wire_pickle::decode::<Vec<u8>>(
+                        reader,
+                        Limits {
+                            bytes: len,
+                            ..limits
+                        },
+                    )
+                });
+                inner.register_recv_frame(frame, sid, HANDSHAKE_2, peer, me, 0);
+                incoming.insert(peer, slot);
             }
         }
-        inner.exchange().await.map_err(err)?;
+        inner.transport().exchange().await.map_err(err)?;
         let mut peers = HashMap::new();
         for (peer, mut state) in states {
             if me < peer {
                 let mut buf = vec![0; 256];
                 state
                     .read_message(
-                        second.get(&peer).ok_or_else(|| err("missing handshake"))?,
+                        &incoming
+                            .remove(&peer)
+                            .ok_or_else(|| err("missing handshake"))?
+                            .take()
+                            .map_err(err)?,
                         &mut buf,
                     )
                     .map_err(err)?;
@@ -214,16 +235,18 @@ impl<M: TrMessenger> SecureMessenger<M> {
             let state = state.into_stateless_transport_mode().map_err(err)?;
             peers.insert(
                 peer,
-                Peer {
+                Arc::new(Mutex::new(Peer {
                     state,
                     next_nonce: 0,
                     received: HashSet::new(),
-                },
+                })),
             );
         }
         Ok(Self {
             inner,
-            _handshake_buffers: (first, second),
+            threshold,
+            round: RoundBudget::new(MAX_WIRE),
+            message_limits: MESSAGE_LIMITS,
             sid: sid.into(),
             me,
             peers,
@@ -254,20 +277,17 @@ impl<M: TrMessenger> SecureMessenger<M> {
         if bytes.len() > MAX_MESSAGE {
             return Err(err("message exceeds limit"));
         }
-        let peer = self
+        let mut peer = self
             .peers
-            .get_mut(&receiver)
-            .ok_or_else(|| err("unknown receiver"))?;
+            .get(&receiver)
+            .ok_or_else(|| err("unknown receiver"))?
+            .lock()
+            .map_err(err)?;
         let total = bytes.len().max(1).div_ceil(CHUNK);
         let mut fragments = Vec::with_capacity(total);
         for index in 0..total {
             let start = index * CHUNK;
             let end = (start + CHUNK).min(bytes.len());
-            let data = if bytes.is_empty() {
-                vec![]
-            } else {
-                bytes[start..end].to_vec()
-            };
             let payload = Payload {
                 sid: address.sid.clone(),
                 topic: address.topic.clone(),
@@ -276,9 +296,9 @@ impl<M: TrMessenger> SecureMessenger<M> {
                 seq: address.seq,
                 index,
                 total,
-                data,
+                data: serde_bytes::Bytes::new(&bytes[start..end]),
             };
-            let plain = serde_pickle::to_vec(&payload, Default::default()).map_err(err)?;
+            let plain = Plaintext::serialize(&payload).map_err(err)?;
             if plain.len() > 65535 - 16 {
                 return Err(err("secure fragment header too large"));
             }
@@ -287,11 +307,13 @@ impl<M: TrMessenger> SecureMessenger<M> {
             if nonce == u64::MAX {
                 return Err(err("nonce exhausted"));
             }
-            let mut ciphertext = vec![0; plain.len() + 16];
+            // Noise may stage plaintext in its output before encrypting in place.
+            let mut output = Plaintext::zeroed(plain.len() + 16);
             let n = peer
                 .state
-                .write_message(nonce, &plain, &mut ciphertext)
+                .write_message(nonce, &plain, &mut output)
                 .map_err(err)?;
+            let mut ciphertext = output.into_ciphertext();
             ciphertext.truncate(n);
             fragments.push(Fragment { nonce, ciphertext });
         }
@@ -305,21 +327,78 @@ impl<M: TrMessenger> SecureMessenger<M> {
         }
         Ok(wire)
     }
+    fn receiving_peer(&self, address: &Address) -> Result<Arc<Mutex<Peer>>, SecureError> {
+        if !self.valid_sid(&address.sid) || (address.dst != 0 && address.dst != self.me) {
+            return Err(err("invalid incoming address"));
+        }
+        self.peers
+            .get(&address.src)
+            .cloned()
+            .ok_or_else(|| err("unknown sender"))
+    }
+
+    #[cfg(test)]
     fn open<'a>(
-        &'a mut self,
+        &self,
         address: &'a Address,
         message: WireMessage,
     ) -> Result<FragmentReader<'a>, SecureError> {
-        if !self.valid_sid(&address.sid)
-            || (address.dst != 0 && address.dst != self.me)
-            || address.src == 0
-        {
-            return Err(err("invalid incoming address"));
+        FragmentReader::new(address, self.receiving_peer(address)?, message)
+    }
+
+    async fn exchange_round(&mut self) -> Result<(), SecureError> {
+        if let Some(e) = &self.error {
+            return Err(err(e));
         }
-        let peer = self
-            .peers
-            .get_mut(&address.src)
-            .ok_or_else(|| err("unknown sender"))?;
+        // A cancelled or failed exchange cannot reuse pending addresses or nonce state.
+        self.error = Some(err("secure exchange was interrupted"));
+        let result = self
+            .inner
+            .transport()
+            .exchange()
+            .await
+            .map_err(err)
+            .and_then(|()| self.finish_receives());
+        if let Err(e) = result {
+            self.error = Some(err(&e));
+            return Err(e);
+        }
+        self.pending_keys.clear();
+        self.round = RoundBudget::new(MAX_WIRE);
+        self.error = None;
+        Ok(())
+    }
+
+    fn finish_receives(&mut self) -> Result<(), SecureError> {
+        // Prepare every assignment before exposing any decoded value to the caller.
+        let commits = self
+            .pending
+            .drain(..)
+            .map(|prepare| prepare())
+            .collect::<Result<Vec<_>, _>>()?;
+        for commit in commits {
+            commit();
+        }
+        Ok(())
+    }
+}
+
+struct FragmentReader<'a> {
+    address: &'a Address,
+    peer: Arc<Mutex<Peer>>,
+    total: usize,
+    wire_bytes: usize,
+    data_bytes: usize,
+    fragments: std::vec::IntoIter<Fragment>,
+    current: Cursor<Plaintext>,
+}
+
+impl<'a> FragmentReader<'a> {
+    fn new(
+        address: &'a Address,
+        peer: Arc<Mutex<Peer>>,
+        message: WireMessage,
+    ) -> Result<Self, SecureError> {
         let total = message.fragments.len();
         if total == 0 || total > MAX_MESSAGE.div_ceil(CHUNK) {
             return Err(err("invalid fragment count"));
@@ -331,86 +410,31 @@ impl<M: TrMessenger> SecureMessenger<M> {
             wire_bytes: 0,
             data_bytes: 0,
             fragments: message.fragments.into_iter(),
-            current: Cursor::new(Vec::new()),
+            current: Cursor::default(),
         })
     }
 
-    async fn exchange_with_limits(&mut self, limits: Limits) -> Result<(), SecureError> {
-        if let Some(e) = &self.error {
-            return Err(err(e));
-        }
-        // If the future is cancelled at the await point, do not reuse a
-        // messenger whose sends, receives, and nonce state may be partial.
-        self.error = Some(err("secure exchange was interrupted"));
-        if let Err(e) = self.inner.exchange().await {
-            self.error = Some(err(e));
-            return Err(err(self.error.as_ref().unwrap()));
-        }
-        if let Err(error) = self.finish_receives(limits) {
-            self.error = Some(error);
-            return Err(err(self.error.as_ref().unwrap()));
-        }
-        self.pending_keys.clear();
-        self.error = None;
-        Ok(())
-    }
-
-    fn finish_receives(&mut self, limits: Limits) -> Result<(), SecureError> {
-        let mut commits = Vec::with_capacity(self.pending.len());
-        for item in std::mem::take(&mut self.pending) {
-            let read = || {
-                let mut input = self.open(&item.addr, *item.buf)?;
-                // decode requires STOP followed by physical EOF on this same stream.
-                (item.decode)(&mut input, limits)
-            };
-            #[cfg(test)]
-            let result = crate::decode_memory::measure_decode(read);
-            #[cfg(not(test))]
-            let result = read();
-            commits.push(result.map_err(|failure| {
-                err(format!(
-                    "receive {} from {}: {failure}",
-                    item.addr.topic, item.addr.src
-                ))
-            })?);
-        }
-        // A late authentication, parsing or budget failure leaves every caller's slot intact.
-        for commit in commits {
-            commit();
-        }
-        Ok(())
-    }
-}
-
-struct FragmentReader<'a> {
-    address: &'a Address,
-    peer: &'a mut Peer,
-    total: usize,
-    wire_bytes: usize,
-    data_bytes: usize,
-    fragments: std::vec::IntoIter<Fragment>,
-    current: Cursor<Vec<u8>>,
-}
-
-impl FragmentReader<'_> {
-    fn decrypt(&mut self, fragment: Fragment) -> io::Result<Vec<u8>> {
+    fn decrypt(&mut self, fragment: Fragment) -> io::Result<Plaintext> {
         let bad = io::Error::other;
         let Fragment { nonce, ciphertext } = fragment;
-        if ciphertext.len() > MAX_CIPHERTEXT || self.peer.received.contains(&nonce) {
+        let mut peer = self
+            .peer
+            .lock()
+            .map_err(|_| bad("secure peer lock poisoned"))?;
+        if ciphertext.len() > MAX_CIPHERTEXT || peer.received.contains(&nonce) {
             return Err(bad("invalid or replayed fragment"));
         }
         self.wire_bytes += ciphertext.len();
         if self.wire_bytes > MAX_WIRE {
             return Err(bad("encrypted message exceeds wire limit"));
         }
-        let mut plain = vec![0; ciphertext.len()];
-        let n = self
-            .peer
+        let mut plain = Plaintext::zeroed(ciphertext.len());
+        let n = peer
             .state
             .read_message(nonce, &ciphertext, &mut plain)
             .map_err(io::Error::other)?;
         drop(ciphertext);
-        let p: Payload = wire_pickle::decode(&mut &plain[..n], ENVELOPE_LIMITS)?;
+        let p: Payload<Plaintext> = wire_pickle::decode(&mut &plain[..n], ENVELOPE_LIMITS)?;
         let index = self.total - self.fragments.len() - 1;
         if p.sid != self.address.sid
             || p.topic != self.address.topic
@@ -427,7 +451,7 @@ impl FragmentReader<'_> {
         if self.data_bytes > MAX_MESSAGE {
             return Err(bad("message exceeds limit"));
         }
-        self.peer.received.insert(nonce);
+        peer.received.insert(nonce);
         Ok(p.data)
     }
 }
@@ -435,7 +459,7 @@ impl FragmentReader<'_> {
 impl BufRead for FragmentReader<'_> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         while self.current.position() == self.current.get_ref().len() as u64 {
-            self.current = Cursor::new(Vec::new());
+            self.current = Cursor::default();
             let Some(fragment) = self.fragments.next() else {
                 break;
             };
@@ -461,7 +485,7 @@ impl Read for FragmentReader<'_> {
     }
 }
 
-impl<M: TrMessenger> TrMessenger for SecureMessenger<M> {
+impl<M: BoundedMessenger> TrMessenger for SecureMessenger<M> {
     type Err = SecureError;
     fn register_send<T>(
         &mut self,
@@ -489,7 +513,7 @@ impl<M: TrMessenger> TrMessenger for SecureMessenger<M> {
             self.error = Some(err("duplicate send address"));
             return self;
         }
-        let bytes = match serde_pickle::to_vec(val, Default::default()) {
+        let bytes = match Plaintext::serialize(val) {
             Ok(bytes) => bytes,
             Err(e) => {
                 self.error = Some(err(e));
@@ -514,6 +538,7 @@ impl<M: TrMessenger> TrMessenger for SecureMessenger<M> {
             match self.seal(&address, receiver, &bytes) {
                 Ok(wire) => {
                     self.inner
+                        .transport()
                         .register_send(&wire, sid, &route, src, receiver, seq);
                 }
                 Err(e) => {
@@ -550,7 +575,41 @@ impl<M: TrMessenger> TrMessenger for SecureMessenger<M> {
             self.error = Some(err("duplicate receive address"));
             return self;
         }
-        let mut buf = Box::new(WireMessage { fragments: vec![] });
+        let peer = match self.receiving_peer(&addr) {
+            Ok(peer) => peer,
+            Err(e) => {
+                self.error = Some(e);
+                return self;
+            }
+        };
+        let Some(wire_limits) = frame_limits(sid, topic, self.threshold) else {
+            self.error = Some(err("unknown receive topic"));
+            return self;
+        };
+        let message_limits = self.message_limits;
+        let (frame, slot) = self.round.frame(wire_limits.bytes, move |reader, len| {
+            let wire = wire_pickle::decode(
+                reader,
+                Limits {
+                    bytes: len,
+                    ..wire_limits
+                },
+            )?;
+            let read = || {
+                let mut input = FragmentReader::new(&addr, peer, wire).map_err(io::Error::other)?;
+                wire_pickle::decode::<T>(&mut input, message_limits)
+            };
+            #[cfg(test)]
+            let result = crate::decode_memory::measure_decode(read);
+            #[cfg(not(test))]
+            let result = read();
+            result.map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("receive {} from {}: {e}", addr.topic, addr.src),
+                )
+            })
+        });
         let route = format!(
             "{}{}",
             if dst == 0 {
@@ -561,24 +620,24 @@ impl<M: TrMessenger> TrMessenger for SecureMessenger<M> {
             topic
         );
         self.inner
-            .register_recv(buf.as_mut(), sid, &route, src, self.me, seq);
-        let dest = out as *mut T;
-        let decode: Decode = Box::new(move |input, limits| {
-            let value: T = wire_pickle::decode(input, limits).map_err(err)?;
-            Ok(Box::new(move || {
-                // Private callers keep every registered destination alive through exchange.
-                unsafe {
-                    *dest = value;
-                }
-            }))
-        });
-        self.pending.push(Pending { addr, buf, decode });
+            .register_recv_frame(frame, sid, &route, src, self.me, seq);
+        let dest = ReceiveDestination(out);
+        self.pending.push(Box::new(move || {
+            let value = slot.take().map_err(err)?;
+            Ok(Box::new(move || dest.store(value)))
+        }));
         self
     }
     async fn exchange(&mut self) -> Result<(), SecureError> {
-        self.exchange_with_limits(MESSAGE_LIMITS).await
+        self.exchange_round().await
     }
 }
+
+#[cfg(test)]
+pub(crate) mod plaintext_tests;
+
+#[cfg(test)]
+mod receive_tests;
 
 #[cfg(test)]
 mod tests {
@@ -587,7 +646,7 @@ mod tests {
     use dashmap::DashMap;
     use std::sync::Arc;
 
-    async fn pair() -> (
+    pub(super) async fn pair() -> (
         SecureMessenger<ToyMessenger>,
         SecureMessenger<ToyMessenger>,
         Arc<DashMap<u128, Vec<u8>>>,
@@ -595,8 +654,8 @@ mod tests {
         let db = Arc::new(DashMap::new());
         let players = HashSet::from([1, 2]);
         let (a, b) = tokio::join!(
-            SecureMessenger::establish(ToyMessenger::new(db.clone()), "session", &players, 1),
-            SecureMessenger::establish(ToyMessenger::new(db.clone()), "session", &players, 2)
+            SecureMessenger::establish(ToyMessenger::new(db.clone()), "session", &players, 1, 2),
+            SecureMessenger::establish(ToyMessenger::new(db.clone()), "session", &players, 2, 2)
         );
         (a.unwrap(), b.unwrap(), db)
     }
@@ -646,14 +705,14 @@ mod tests {
                     .len()
                     > CHUNK
             );
+            receiver.message_limits = limits;
             let mut first = 7u16;
             let mut second = vec![11u16];
             sender.register_send(&13u16, "session", "first", 1, 2, 0);
             sender.register_send(&records, "session", "records", 1, 2, 0);
             receiver.register_recv(&mut first, "session", "first", 1, 2, 0);
             receiver.register_recv(&mut second, "session", "records", 1, 2, 0);
-            let (sent, received) =
-                tokio::join!(sender.exchange(), receiver.exchange_with_limits(limits));
+            let (sent, received) = tokio::join!(sender.exchange(), receiver.exchange());
             sent.unwrap();
             if expect_error {
                 let error = received.unwrap_err().to_string();
@@ -699,7 +758,7 @@ mod tests {
 
     #[tokio::test]
     async fn replay_tamper_and_wrong_context_are_rejected() {
-        let (mut a, mut b, _) = pair().await;
+        let (mut a, b, _) = pair().await;
         let addr = Address {
             sid: "session".into(),
             topic: "private".into(),
@@ -708,7 +767,7 @@ mod tests {
             seq: 0,
         };
         let wire = a.seal(&addr, 2, b"hello").unwrap();
-        let mut read = |addr: &Address, wire: WireMessage| -> Result<Vec<u8>, SecureError> {
+        let read = |addr: &Address, wire: WireMessage| -> Result<Vec<u8>, SecureError> {
             let mut bytes = Vec::new();
             b.open(addr, wire)?.read_to_end(&mut bytes).map_err(err)?;
             Ok(bytes)

@@ -1,6 +1,6 @@
 //! 端到端集成测试: keygen + sign_batch + reshare.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use curve_abstract::{TrCurve, TrMessenger, TrPoint, TrScalar};
@@ -12,7 +12,7 @@ use crate::keygen::{commitment_view_digest, keygen_inner};
 use crate::toy_messenger::{ToyMessenger, index};
 use crate::{Keystore, Signature, keygen, reshare, sign_batch};
 
-async fn run_keygen(players: HashSet<usize>, th: usize) -> Vec<Keystore> {
+pub(super) async fn run_keygen(players: HashSet<usize>, th: usize) -> Vec<Keystore> {
     let db = Arc::new(DashMap::new());
     let mut handles = Vec::new();
     for &i in &players {
@@ -122,24 +122,83 @@ async fn test_keygen_sign_2_of_3() {
 }
 
 #[test]
-fn commitment_digest_binds_session_roster_threshold_and_all_coefficients() {
-    let g = Curve25519::generator();
-    let row_a = vec![g.clone(), g.add(g)];
-    let row_b = vec![g.add(g), g.clone()];
-    let mut table = HashMap::from([(1, row_a.clone()), (2, row_b.clone())]);
+fn signer_list_matches_the_same_wire_vector_on_all_pointer_widths() {
+    let signers = HashSet::from([0x89ab_cd00, 3, 1]);
+    let expected = [
+        1, 0, 0, 0, 0, 0, 0, 0, // ID 1
+        3, 0, 0, 0, 0, 0, 0, 0, // ID 3
+        0x00, 0xcd, 0xab, 0x89, 0, 0, 0, 0, // ID 0x89ab_cd00
+    ];
+    assert_eq!(crate::sign::encode_signers(&signers), expected);
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn signer_list_preserves_bits_above_u32() {
+    let signers = HashSet::from([0x0102_0304_0506_0708]);
+    assert_eq!(
+        crate::sign::encode_signers(&signers),
+        [8, 7, 6, 5, 4, 3, 2, 1]
+    );
+}
+
+#[tokio::test]
+async fn keygen_threshold_outside_range_fails_before_handshake() {
+    use std::sync::atomic::Ordering;
+
+    let players = HashSet::from([1, 2, 3]);
+    for threshold in [0, 4] {
+        let messenger = ToyMessenger::new(Arc::default());
+        let exchanges = messenger.exchange_counter();
+        let result = timeout(
+            Duration::from_secs(2),
+            keygen(
+                messenger,
+                "invalid-threshold".into(),
+                players.clone(),
+                1,
+                threshold,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("keygen waited for peers despite an invalid threshold");
+        let error = result.err().expect("keygen accepted an invalid threshold");
+        assert_eq!(error.get_name(), "InvalidThreshold");
+        assert_eq!(exchanges.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn keygen_threshold_accepts_one_and_all_players() {
+    let players = HashSet::from([1, 2, 3]);
+    for threshold in [1, players.len()] {
+        let keys = timeout(
+            Duration::from_secs(10),
+            run_keygen(players.clone(), threshold),
+        )
+        .await
+        .expect("keygen did not complete at a valid threshold");
+        let public_key = keys[0].public_key();
+        for key in keys {
+            assert_eq!(key.public_key(), public_key);
+            assert_eq!(key.vss_scheme.len(), players.len());
+            assert!(key.vss_scheme.values().all(|row| row.len() == threshold));
+        }
+    }
+}
+
+#[test]
+fn commitment_digest_binds_session_roster_threshold_and_each_commitment() {
+    let mut table = BTreeMap::from([(1, [1; 32]), (2, [2; 32])]);
     let digest = commitment_view_digest("session", 2, &table);
-    let reverse_order = HashMap::from([(2, row_b.clone()), (1, row_a.clone())]);
-    assert_eq!(digest, commitment_view_digest("session", 2, &reverse_order));
     assert_ne!(digest, commitment_view_digest("next-session", 2, &table));
     assert_ne!(digest, commitment_view_digest("session", 1, &table));
-
-    let different_roster = HashMap::from([(1, row_a), (3, row_b)]);
-    assert_ne!(
-        digest,
-        commitment_view_digest("session", 2, &different_roster)
-    );
-
-    table.get_mut(&2).unwrap()[1] = g.add(g);
+    table.insert(2, [3; 32]);
+    assert_ne!(digest, commitment_view_digest("session", 2, &table));
+    table.remove(&2);
+    table.insert(3, [2; 32]);
     assert_ne!(digest, commitment_view_digest("session", 2, &table));
 }
 
@@ -148,9 +207,8 @@ async fn keygen_rejects_conflicting_digests_before_sending_shares() {
     let sid = "digest-disagreement";
     let db = Arc::new(DashMap::new());
     let mut fixtures = ToyMessenger::new(db.clone());
-    let row = vec![Curve25519::generator().clone(); 2];
     for (peer, digest) in [(2, [0u8; 32]), (3, [1u8; 32])] {
-        fixtures.register_send(&row, sid, "FiX", peer, 1, 0);
+        fixtures.register_send(&digest, sid, "FiX_commit", peer, 1, 0);
         fixtures.register_send(&digest, sid, "FiX_digest", peer, 1, 0);
     }
     fixtures.exchange().await.unwrap();
@@ -172,7 +230,9 @@ async fn keygen_rejects_conflicting_digests_before_sending_shares() {
     assert_eq!(err.get_name(), "CommitmentViewMismatch");
     for peer in [2, 3] {
         assert!(db.contains_key(&index(sid, "FiX_digest", 1, peer, 0)));
-        assert!(!db.contains_key(&index(sid, "xij_ct", 1, peer, 0)));
+        for topic in ["FiX", "FiX_salt", "xij_ct"] {
+            assert!(!db.contains_key(&index(sid, topic, 1, peer, 0)));
+        }
     }
 }
 
@@ -188,6 +248,53 @@ async fn test_sign_batch_two_messages() {
     .await;
     assert_eq!(sigs.len(), 2);
     assert_ne!(sigs[0].R, sigs[1].R);
+}
+
+#[tokio::test]
+async fn mixed_offsets_match_the_original_verification_points_and_sign_under_each_child_key() {
+    use svarog_lagrange::VerifiableSecretSharing;
+
+    let keys = run_keygen(HashSet::from([1, 2, 3]), 2).await;
+    let root_pk = keys[0].public_key();
+    let offsets = [Scalar::default(), Scalar::new(7), Scalar::new(-3)];
+    let child_keys = offsets.each_ref().map(|offset| root_pk.add_gx(offset));
+    for (offset, child_pk) in offsets.iter().zip(&child_keys) {
+        // Reference implementation from the original protocol: offset one dealer's constant.
+        let mut reference = keys[0].vss_scheme.clone();
+        let constant = &mut reference.get_mut(&1).unwrap()[0];
+        *constant = constant.add_gx(offset);
+        for signer in [2, 3] {
+            let base_share = Curve25519::eval_xi_com(signer, &keys[0].vss_scheme);
+            assert_eq!(
+                base_share.sub(&root_pk).add(child_pk),
+                Curve25519::eval_xi_com(signer, &reference)
+            );
+        }
+    }
+
+    let messages = [b"root".to_vec(), b"positive".to_vec(), b"negative".to_vec()];
+    let db = Arc::new(DashMap::new());
+    let sign = |key| {
+        sign_batch(
+            ToyMessenger::new(db.clone()),
+            "mixed-offsets".into(),
+            HashSet::from([2, 3]),
+            key,
+            offsets.to_vec(),
+            messages.to_vec(),
+        )
+    };
+    let (second, third) = tokio::join!(sign(&keys[1]), sign(&keys[2]));
+    let signatures = second.unwrap();
+    assert_eq!(signatures, third.unwrap());
+    assert_eq!(signatures.len(), messages.len());
+    for (index, signature) in signatures.iter().enumerate() {
+        signature
+            .verify(&child_keys[index], &messages[index])
+            .unwrap();
+        let other_key = &child_keys[(index + 1) % child_keys.len()];
+        assert!(signature.verify(other_key, &messages[index]).is_err());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -377,4 +484,177 @@ fn aes_decrypt_distinguishes_nonce_length_from_authentication_failure() {
     message.ciphertext[0] ^= 1;
     let err = aes_decrypt(&key, &message).unwrap_err();
     assert_eq!(err.get_name(), "AesGcmDecryptFailed");
+}
+
+#[tokio::test]
+async fn changed_coefficient_is_rejected_before_share_exchange() {
+    use crate::keygen::contribution_digest;
+
+    let sid = "opening-check";
+    let db = Arc::new(DashMap::new());
+    let node = keygen_inner(
+        ToyMessenger::new(db.clone()),
+        sid.into(),
+        HashSet::from([1, 2]),
+        1,
+        2,
+        None,
+        None,
+    );
+    let peer = async {
+        let mut chan = ToyMessenger::new(db.clone());
+        let mut row = vec![Curve25519::generator().clone(); 2];
+        let salt = [7u8; 32];
+        let commitment = contribution_digest(sid, 2, &salt, &row);
+        let mut other = [0u8; 32];
+        chan.register_send(&commitment, sid, "FiX_commit", 2, 1, 0);
+        chan.register_recv(&mut other, sid, "FiX_commit", 1, 2, 0);
+        chan.exchange().await.unwrap();
+        let view = commitment_view_digest(sid, 2, &BTreeMap::from([(1, other), (2, commitment)]));
+        chan.register_send(&view, sid, "FiX_digest", 2, 1, 0);
+        chan.exchange().await.unwrap();
+        row[1] = row[1].add(&row[1]);
+        chan.register_send(&row, sid, "FiX", 2, 1, 0);
+        chan.register_send(&salt, sid, "FiX_salt", 2, 1, 0);
+        chan.exchange().await.unwrap();
+    };
+    let (result, ()) = timeout(Duration::from_secs(10), async { tokio::join!(node, peer) })
+        .await
+        .unwrap();
+    assert_eq!(
+        result.err().unwrap().get_name(),
+        "InvalidContributionOpening"
+    );
+    assert!(!db.contains_key(&index(sid, "xij_ct", 1, 2, 0)));
+}
+
+#[tokio::test]
+async fn signing_and_reshare_check_local_identity_and_counts_before_handshake() {
+    use std::sync::atomic::Ordering;
+
+    let players = HashSet::from([1, 2, 3]);
+    let keys = run_keygen(players.clone(), 2).await;
+    let local = &keys[0];
+    for (signers, expected) in [
+        (HashSet::from([2, 3]), "NotASigner"),
+        (HashSet::from([1]), "InsufficientSigners"),
+    ] {
+        let messenger = ToyMessenger::new(Arc::default());
+        let exchanges = messenger.exchange_counter();
+        let result = timeout(
+            Duration::from_secs(2),
+            sign_batch(
+                messenger,
+                "invalid-signers".into(),
+                signers,
+                local,
+                vec![Scalar::default()],
+                vec![b"test".to_vec()],
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err().get_name(), expected);
+        assert_eq!(exchanges.load(Ordering::Relaxed), 0);
+    }
+
+    for (roster, id, threshold, key, expected) in [
+        (players.clone(), 2, 2, Some(local), "InvalidArgument"),
+        (HashSet::from([2, 3]), 1, 2, Some(local), "InvalidArgument"),
+        (
+            HashSet::from([1]),
+            1,
+            1,
+            Some(local),
+            "InsufficientActiveProducers",
+        ),
+        (players.clone(), 1, 4, None, "InvalidThreshold"),
+        (players, 1, 0, None, "InvalidThreshold"),
+    ] {
+        let messenger = ToyMessenger::new(Arc::default());
+        let exchanges = messenger.exchange_counter();
+        let result = timeout(
+            Duration::from_secs(2),
+            reshare(
+                messenger,
+                "invalid-reshare".into(),
+                roster,
+                id,
+                threshold,
+                key,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.err().unwrap().get_name(), expected);
+        assert_eq!(exchanges.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn reshare_counts_old_shares_at_the_old_threshold() {
+    let old_keys = run_keygen(HashSet::from([1, 2, 3]), 2).await;
+    let pk = old_keys[0].public_key();
+    let new_players = HashSet::from([1, 2, 4]);
+    let mut inputs: Vec<_> = old_keys
+        .into_iter()
+        .take(2)
+        .map(|ks| (ks.i, Some(ks)))
+        .collect();
+    inputs.push((4, None));
+    let new_keys = timeout(
+        Duration::from_secs(10),
+        run_reshare("raise-with-two-old-shares", inputs, new_players.clone(), 3),
+    )
+    .await
+    .unwrap();
+    for key in &new_keys {
+        assert_eq!(key.public_key(), pk);
+        assert!(key.vss_scheme.values().all(|row| row.len() == 3));
+    }
+    let msg = b"after raising threshold";
+    let signatures = run_sign(new_keys.clone(), new_players.clone(), vec![msg.to_vec()]).await;
+    signatures[0].verify(&pk, msg).unwrap();
+
+    let db = Arc::new(DashMap::new());
+    let sid = "lower-with-two-old-shares";
+    let mut tasks = Vec::new();
+    for key in new_keys {
+        let messenger = ToyMessenger::new(db.clone());
+        let roster = new_players.clone();
+        tasks.push(tokio::spawn(async move {
+            reshare(
+                messenger,
+                sid.into(),
+                roster,
+                key.i,
+                2,
+                (key.i != 4).then_some(&key),
+            )
+            .await
+        }));
+    }
+    for task in tasks {
+        let result = timeout(Duration::from_secs(10), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result.err().unwrap().get_name(),
+            "InsufficientActiveProducers"
+        );
+    }
+    for &holder in &[1, 2] {
+        for &peer in &new_players {
+            if peer != holder {
+                assert!(!db.contains_key(&index(
+                    sid,
+                    "__svarog_secure_p/reshare/r0b/split",
+                    holder,
+                    peer,
+                    0
+                )));
+            }
+        }
+    }
 }

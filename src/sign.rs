@@ -3,13 +3,14 @@
 //! 3-round commit-reveal-respond, N messages per batch. For each (msg, tweak):
 //! 1. Derive child public key $\mathrm{pk}^{(s)} = \mathrm{pk} + \nabla x^{(s)} G$, adjust $x_i^{(s)}$.
 //! 2. R1 broadcast $H(m, S, R_i)$. R2 reveal $R_i$. R3 broadcast
-//!    $z_i = r_i + c\cdot\lambda_i\cdot x_i^{(s)}$, where $c = H(R, \mathrm{pk}, m)$.
-//! 3. Verify $z_j G = R_j + (\lambda_j c) X_j$, aggregate $s = \sum_i z_i$.
+//!    $z_i = r_i + c\cdot\lambda_i\cdot x_i^{(s)}$, where $c = H(R, \mathrm{pk}^{(s)}, m)$.
+//! 3. Verify $z_j G = R_j + (\lambda_j c)(X_j + \nabla x^{(s)} G)$, aggregate $s = \sum_i z_i$.
 //!
-//! Engineering hardening: $H(m, S, R_i)$ includes $(m, S)$ (not just $H(R_i)$ as in the paper),
-//! preventing replay; the same $R_i$ commits differently across sessions/batches.
+//! The first-round commitment binds the message, sorted signer list, and nonce point.
+//! Each signer ID is encoded as an unsigned 64-bit little-endian integer.
+//! The secure messenger checks the session ID, sender, and batch index.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use curve_abstract::{TrMessenger, TrPoint as _, TrScalar as _};
 use erreur::*;
@@ -18,9 +19,10 @@ use sha2::{Digest, Sha512, digest::Update};
 use svarog_curve25519::{Curve25519, Point, Scalar};
 use svarog_lagrange::{Keystore, VerifiableSecretSharing};
 
+use crate::BoundedMessenger;
 use crate::macros::make_vec_with;
 use crate::secure_messenger::SecureMessenger;
-use crate::{checked_root_public_key, let_immutable, make_map, make_vec, validate_public_key};
+use crate::{checked_key_parameters, let_immutable, make_map, make_vec, validate_public_key};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Signature {
@@ -28,8 +30,16 @@ pub struct Signature {
     pub s: Scalar,
 }
 
+pub(super) fn encode_signers(signers: &HashSet<usize>) -> Vec<u8> {
+    let mut ids: Vec<_> = signers.iter().copied().collect();
+    ids.sort_unstable();
+    ids.into_iter()
+        .flat_map(|id| (id as u64).to_le_bytes())
+        .collect()
+}
+
 pub async fn sign_batch(
-    chan: impl TrMessenger,
+    chan: impl BoundedMessenger,
     sid: String,
     signers: HashSet<usize>,
     keystore: &Keystore<Curve25519>,
@@ -60,7 +70,15 @@ pub async fn sign_batch(
         )
     );
 
-    let base_pk = checked_root_public_key(keystore)?;
+    let (base_pk, threshold) = checked_key_parameters(keystore)?;
+    assert_throw!(
+        signers.len() >= threshold,
+        "InsufficientSigners",
+        format!(
+            "sign_batch: need {threshold} participants, got {}",
+            signers.len()
+        )
+    );
     let mut child_pk_vec = Vec::with_capacity(ntask);
     for offset in &offsets {
         let child_pk = base_pk.add_gx(offset);
@@ -68,13 +86,11 @@ pub async fn sign_batch(
         child_pk_vec.push(child_pk);
     }
 
-    let mut chan = SecureMessenger::establish(chan, sid, &signers, my_id)
+    let mut chan = SecureMessenger::establish(chan, sid, &signers, my_id, threshold)
         .await
         .catch("SecureChannelFailed", "sign_batch")?;
 
-    let mut S: Vec<usize> = signers.iter().cloned().collect();
-    S.sort();
-    let S: Vec<u8> = S.iter().flat_map(|&x| x.to_le_bytes()).collect();
+    let signer_bytes = encode_signers(&signers);
 
     let recv_keys: HashSet<(usize, usize)> = {
         let mut obj = HashSet::new();
@@ -86,31 +102,13 @@ pub async fn sign_batch(
         obj
     };
 
-    // Non-hardened derivation (per-task tweak).
-    let mut vss_scheme_vec = make_vec!(ntask, HashMap::<usize, Vec<Point>>::new());
-    let mut xi_hold = make_vec!(ntask, Scalar::default());
-    for seq in 0..ntask {
-        let tweak_sk = offsets[seq].clone();
-        let mut vss_scheme = keystore.vss_scheme.clone();
-        let mut xi = keystore.xi.clone();
-        xi = xi.add(&tweak_sk);
-
-        let j = *vss_scheme.keys().min().unwrap();
-        let guj = vss_scheme.get_mut(&j).unwrap().get_mut(0).unwrap();
-        *guj = guj.add_gx(&tweak_sk);
-
-        vss_scheme_vec[seq] = vss_scheme;
-        xi_hold[seq] = xi;
-    }
-    let_immutable!(vss_scheme_vec, xi_hold);
-
     // -- R1 broadcast $\mathrm{ComR}_i = H(m, S, R_i)$ --
     let ri_hold = make_vec_with(ntask, |_| Scalar::new_rand());
     let Ri_send = make_vec_with(ntask, |seq| Point::new_gx(&ri_hold[seq]));
     let ComRi_send = make_vec_with(ntask, |seq| {
         Sha512::new()
             .chain(&msgs[seq])
-            .chain(&S)
+            .chain(&signer_bytes)
             .chain(Ri_send[seq].to_bytes())
             .finalize()
             .to_vec()
@@ -148,7 +146,7 @@ pub async fn sign_batch(
             let j_idx = &(*j, seq);
             let com_eval = Sha512::new()
                 .chain(msg)
-                .chain(&S)
+                .chain(&signer_bytes)
                 .chain(Rj_recv[j_idx].to_bytes())
                 .finalize()
                 .to_vec();
@@ -188,8 +186,8 @@ pub async fn sign_batch(
     let zi_send = make_vec_with(ntask, |seq| {
         let c = &c_hold[seq];
         let ri = &ri_hold[seq];
-        let xi = &xi_hold[seq];
-        ri.add(&c.mul(&lambda_i).mul(xi))
+        let xi = keystore.xi.add(&offsets[seq]);
+        ri.add(&c.mul(&lambda_i).mul(&xi))
     });
     let mut zj_recv = make_map!(&recv_keys, Scalar::default());
     for (seq, val) in zi_send.iter().enumerate() {
@@ -204,16 +202,18 @@ pub async fn sign_batch(
         .catch("ExchangeFailed", "sign_batch R3 (zi)")?;
     let_immutable!(zj_recv);
 
-    // Verify $z_j G \stackrel{?}{=} R_j + (\lambda_j c) X_j$.
     for j in &others {
         let lambda_j = Curve25519::lagrange_lambda(*j, &signers);
+        let base_share = Curve25519::eval_xi_com(*j, &keystore.vss_scheme);
+        // X_j + offset·G = (X_j - base_pk) + child_pk for every message.
+        let share_minus_root = base_share.sub(&base_pk);
         for seq in 0..ntask {
             let j_idx = &(*j, seq);
             let zjG = Point::new_gx(&zj_recv[j_idx]);
             let Rj = &Rj_recv[j_idx];
             let c = &c_hold[seq];
-            let Xj = Curve25519::eval_xi_com(*j, &vss_scheme_vec[seq]);
-            let zj_valid = zjG == Rj.add(&Xj.mul_x(&lambda_j.mul(c)));
+            let child_share = share_minus_root.add(&child_pk_vec[seq]);
+            let zj_valid = zjG == Rj.add(&child_share.mul_x(&lambda_j.mul(c)));
             assert_throw!(
                 zj_valid,
                 "InvalidPartialSignature",

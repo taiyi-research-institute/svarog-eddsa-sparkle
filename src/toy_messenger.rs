@@ -3,7 +3,8 @@
 //!
 //! 与 svarog-ecdsa-otmta 的 toy_messenger 同构, 可独立演进.
 
-use std::{any::Any, collections::HashMap, sync::Arc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{collections::HashMap, sync::Arc};
 
 use blake2::Blake2bVar;
 use blake2::digest::{Update, VariableOutput};
@@ -13,24 +14,39 @@ use erreur::*;
 use serde::{Deserialize, Serialize};
 use tokio::time::{Duration, sleep};
 
-type DePtr = *mut dyn Any;
-type DeFn = Box<dyn Fn(&[u8], &mut dyn Any) -> Resultat<()>>;
+use crate::receive::{BoundedMessenger, ReceiveFrame};
 
-pub struct ToyMessenger {
-    db: Arc<DashMap<u128, Vec<u8>>>,
-    tx: Vec<(u128, Vec<u8>)>,
-    rx: HashMap<u128, (DePtr, DeFn)>,
+type Receive = Box<dyn FnOnce(&[u8]) -> Resultat<()> + Send>;
+
+// The legacy TrMessenger interface requires tests to keep the destination
+// alive and exclusively borrowed until exchange completes.
+struct RegisteredDestination<T>(*mut T);
+unsafe impl<T: Send> Send for RegisteredDestination<T> {}
+impl<T> RegisteredDestination<T> {
+    fn store(self, value: T) {
+        unsafe { *self.0 = value };
+    }
 }
 
-unsafe impl Send for ToyMessenger {}
+pub struct ToyMessenger {
+    exchanges: Arc<AtomicUsize>,
+    db: Arc<DashMap<u128, Vec<u8>>>,
+    tx: Vec<(u128, Vec<u8>)>,
+    rx: HashMap<u128, Receive>,
+}
 
 impl ToyMessenger {
     pub fn new(db: Arc<DashMap<u128, Vec<u8>>>) -> Self {
         Self {
+            exchanges: Arc::default(),
             db,
             tx: Vec::new(),
             rx: HashMap::new(),
         }
+    }
+
+    pub fn exchange_counter(&self) -> Arc<AtomicUsize> {
+        self.exchanges.clone()
     }
 }
 
@@ -68,34 +84,60 @@ impl TrMessenger for ToyMessenger {
         T: Serialize + for<'de> Deserialize<'de> + Clone + Send + Sync + 'static,
     {
         let key = index(sid, topic, src, dst, seq);
-        let de_ptr: DePtr = out as *mut T as *mut dyn Any;
-        let de_fn: DeFn = Box::new(|bytes: &[u8], obj: &mut dyn Any| -> Resultat<()> {
-            let obj_typed: &mut T = obj.downcast_mut().unwrap();
-            *obj_typed = serde_pickle::from_slice(bytes, Default::default())
+        let destination = RegisteredDestination(out);
+        let receive: Receive = Box::new(move |bytes| {
+            let value = serde_pickle::from_slice(bytes, Default::default())
                 .catch("DeserializationFailed", "ToyMessenger")?;
+            destination.store(value);
             Ok(())
         });
-        let _ = self.rx.insert(key, (de_ptr, de_fn));
+        self.rx.insert(key, receive);
         self
     }
 
     async fn exchange(&mut self) -> Resultat<()> {
+        self.exchanges.fetch_add(1, Ordering::Relaxed);
         for (key, val) in self.tx.drain(..) {
             let _ = self.db.insert(key, val);
         }
-        let keys: Vec<u128> = self.rx.keys().cloned().collect();
-        for key in &keys {
-            while !self.db.contains_key(key) {
+        for (key, receive) in self.rx.drain() {
+            loop {
+                if let Some(buf) = self.db.get(&key) {
+                    receive(buf.as_slice())?;
+                    break;
+                }
                 sleep(Duration::from_millis(50)).await;
             }
-            let buf = self.db.get(key).unwrap().clone();
-            let (de_ptr, de_fn) = self.rx.get(key).unwrap();
-            unsafe {
-                de_fn(&buf, &mut **de_ptr)?;
-            }
         }
-        self.rx.clear();
         Ok(())
+    }
+}
+
+impl BoundedMessenger for ToyMessenger {
+    type Transport = Self;
+    fn transport(&mut self) -> &mut Self {
+        self
+    }
+
+    fn register_recv_frame(
+        &mut self,
+        frame: ReceiveFrame,
+        sid: &str,
+        topic: &str,
+        src: usize,
+        dst: usize,
+        seq: usize,
+    ) -> &mut Self {
+        let key = index(sid, topic, src, dst, seq);
+        self.rx.insert(
+            key,
+            Box::new(move |bytes| {
+                frame
+                    .read_from(bytes.len(), bytes)
+                    .catch("ReceiveFrameFailed", "ToyMessenger")
+            }),
+        );
+        self
     }
 }
 

@@ -584,9 +584,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "poly1305"
@@ -911,7 +911,7 @@ dependencies = [
 
 [[package]]
 name = "svarog-eddsa-sparkle"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "blake2",
@@ -921,6 +921,7 @@ dependencies = [
  "erreur",
  "hex",
  "rand 0.10.1",
+ "ring",
  "rug",
  "serde",
  "serde-pickle",
@@ -930,6 +931,7 @@ dependencies = [
  "svarog-curve25519",
  "svarog-lagrange",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

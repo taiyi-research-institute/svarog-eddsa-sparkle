@@ -2,9 +2,9 @@
 //!
 //! * [`keygen`] - Feldman VSS + DLog proof + AES encrypted share distribution.
 //! * [`sign_batch`] - Sparkle 3-round signing, N messages per batch.
-//! * [`reshare`] - share rotation (player set and threshold unchanged).
+//! * [`reshare`] - share rotation using a quorum of existing shares.
 //!
-//! Messaging via [`curve_abstract::TrMessenger`]; errors via [`erreur::Resultat`].
+//! Messaging via [`BoundedMessenger`]; errors via [`erreur::Resultat`].
 
 #![allow(nonstandard_style)]
 
@@ -23,7 +23,10 @@ mod macros;
 
 pub(crate) mod aes;
 pub(crate) mod dlog_proof;
+mod plaintext;
+mod receive;
 pub(crate) mod rng;
+pub use receive::{BoundedMessenger, ReceiveFrame, with_bounded_receives};
 mod secure_messenger;
 mod wire_pickle;
 
@@ -49,13 +52,18 @@ pub fn validate_public_key(pk: &Point) -> Resultat<()> {
     Ok(())
 }
 
-fn checked_root_public_key(keystore: &Keystore) -> Resultat<Point> {
+fn checked_key_parameters(keystore: &Keystore) -> Resultat<(Point, usize)> {
+    let threshold = keystore.vss_scheme.values().next().map_or(0, Vec::len);
     assert_throw!(
-        keystore.vss_scheme.values().all(|row| !row.is_empty()),
+        (1..=keystore.vss_scheme.len()).contains(&threshold)
+            && keystore
+                .vss_scheme
+                .values()
+                .all(|row| row.len() == threshold),
         "InvalidPublicKey",
-        "cannot compute the public key without each member's constant commitment"
+        "keystore must contain one commitment per coefficient and agree on a valid threshold"
     );
     let pk = keystore.public_key();
     validate_public_key(&pk)?;
-    Ok(pk)
+    Ok((pk, threshold))
 }

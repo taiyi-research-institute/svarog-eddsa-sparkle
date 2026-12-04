@@ -1,36 +1,57 @@
-//! Threshold EdDSA share rotation (reshare). Player set and threshold unchanged.
+//! Threshold EdDSA share rotation (reshare).
 //!
-//! Protocol shape matches [`svarog_ecdsa_otmta::reshare`]:
-//! * Round 0a (broadcast) alive announcement. Active producers also broadcast
-//!   `expected_pk` and `chain_code` (from their `Keystore`).
-//! * Round 0b (P2P) active producers randomly split $\lambda_i x_i$ into
-//!   $N$ additive shares, sending the $k$-th share to party $k$.
-//! * Then delegate to [`crate::keygen`] with `imported_ui = sum of received splits`,
-//!   preserving `chain_code`. Finally compare aggregated pk against consensus PK.
-//!
-//! Lost-share set is implicit: whoever does not claim `has_share` in Round 0a is lost.
+//! * Round 0a: everyone announces the new threshold. Old share holders also
+//!   announce the old public key, chain code and threshold. At least the old
+//!   threshold of holders must participate before any splits are sent.
+//! * Round 0b: each holder randomly splits $\lambda_i x_i$ into additive
+//!   shares and sends one to each participant on the new roster.
+//! * Each participant uses the sum it received as its contribution to keygen
+//!   at the new threshold, retaining the chain code and checking the public key.
 
 use std::collections::{HashMap, HashSet};
 
-use curve_abstract::{TrCurve, TrMessenger, TrScalar as _};
+use curve_abstract::{TrMessenger, TrScalar as _};
 use erreur::*;
+use rug::{Integer, integer::Order};
 use serde::{Deserialize, Serialize};
 use svarog_curve25519::{Curve25519, Point, Scalar};
 use svarog_lagrange::{Keystore, VerifiableSecretSharing};
+use zeroize::Zeroize;
 
-use crate::checked_root_public_key;
+use crate::BoundedMessenger;
+use crate::checked_key_parameters;
 use crate::keygen::keygen_inner;
 use crate::secure_messenger::SecureMessenger;
 use crate::validate_public_key;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct AliveAnnounce {
-    has_share: bool,
-    pk_and_cc: Option<(Point, [u8; 32])>,
+    new_threshold: usize,
+    old_key: Option<OldKey>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OldKey {
+    public_key: Point,
+    chain_code: [u8; 32],
+    threshold: usize,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+struct SecretSplit {
+    // A staged receive can move into its destination without moving the secret bytes.
+    scalar: Box<Scalar>,
+}
+
+impl Drop for SecretSplit {
+    fn drop(&mut self) {
+        self.scalar.0.zeroize();
+    }
 }
 
 pub async fn reshare(
-    chan: impl TrMessenger,
+    chan: impl BoundedMessenger,
     sid: String,
     new_players: HashSet<usize>,
     i: usize,
@@ -43,23 +64,37 @@ pub async fn reshare(
         format!("reshare: party {} not in new_players", i)
     );
 
-    let my_announce = if let Some(ks) = old_keystore {
-        let old_set: HashSet<usize> = ks.vss_scheme.keys().copied().collect();
+    assert_throw!(
+        (1..=new_players.len()).contains(&th),
+        "InvalidThreshold",
+        "reshare: new threshold must be in 1..=participant count"
+    );
+    let old_key = if let Some(ks) = old_keystore {
         assert_throw!(
-            old_set == new_players,
+            ks.i == i,
             "InvalidArgument",
-            "reshare: keystore's old player set must match new_players"
+            "reshare: keystore ID must match local ID"
         );
-        let pk = checked_root_public_key(ks)?;
-        AliveAnnounce {
-            has_share: true,
-            pk_and_cc: Some((pk, ks.chain_code)),
-        }
+        let (public_key, threshold) = checked_key_parameters(ks)?;
+        assert_throw!(
+            new_players.len() >= threshold,
+            "InsufficientActiveProducers",
+            "reshare: fewer participants than required by the old threshold"
+        );
+        Some(OldKey {
+            public_key,
+            chain_code: ks.chain_code,
+            threshold,
+        })
     } else {
-        AliveAnnounce::default()
+        None
+    };
+    let my_announce = AliveAnnounce {
+        new_threshold: th,
+        old_key,
     };
 
-    let mut chan = SecureMessenger::establish(chan, &sid, &new_players, i)
+    let mut chan = SecureMessenger::establish(chan, &sid, &new_players, i, th)
         .await
         .catch("SecureChannelFailed", "reshare")?;
 
@@ -68,13 +103,8 @@ pub async fn reshare(
         v.sort();
         v
     };
-    let new_player_ordered: Vec<usize> = {
-        let mut v: Vec<usize> = new_players.iter().copied().collect();
-        v.sort();
-        v
-    };
 
-    // -- Round 0a: alive announcement + (expected_pk, chain_code) broadcast --
+    // Round 0a identifies the old share holders before anyone sends a split.
     let mut announces: HashMap<usize, AliveAnnounce> = HashMap::new();
     let _ = announces.insert(i, my_announce.clone());
     for &j in &others {
@@ -89,99 +119,86 @@ pub async fn reshare(
         .await
         .catch("ExchangeFailed", "reshare Round 0a")?;
 
-    let active_producers: HashSet<usize> = announces
-        .iter()
-        .filter_map(|(&id, a)| if a.has_share { Some(id) } else { None })
-        .collect();
-
+    let mut active_producers = HashSet::new();
+    let mut consensus = None;
+    for (&id, announcement) in &announces {
+        assert_throw!(
+            announcement.new_threshold == th,
+            "InconsistentReshareAnnounce",
+            "reshare: participants disagree on the new threshold"
+        );
+        if let Some(old_key) = &announcement.old_key {
+            if let Some(expected) = consensus {
+                assert_throw!(
+                    expected == old_key,
+                    "InconsistentReshareAnnounce",
+                    "reshare: old public key, chain code or threshold differs between holders"
+                );
+            }
+            consensus = Some(old_key);
+            active_producers.insert(id);
+        }
+    }
+    let old_key = consensus.ifnone("InsufficientActiveProducers", "reshare: no old shares")?;
     assert_throw!(
-        active_producers.len() >= th,
+        old_key.threshold > 0 && active_producers.len() >= old_key.threshold,
         "InsufficientActiveProducers",
         format!(
-            "reshare: need >= {} active producers, got {}",
-            th,
+            "reshare: need {} old shares, got {}",
+            old_key.threshold,
             active_producers.len()
         )
     );
-
-    let mut consensus: Option<(Point, [u8; 32])> = None;
-    for &p in &active_producers {
-        let pkc = announces[&p].pk_and_cc.as_ref().ifnone(
-            "MalformedReshareAnnounce",
-            format!(
-                "reshare: producer {} announced has_share=true but no pk/cc",
-                p
-            ),
-        )?;
-        match &consensus {
-            Some(c) => assert_throw!(
-                c == pkc,
-                "InconsistentReshareAnnounce",
-                format!(
-                    "reshare: producer {} disagrees with peers on pk/chain_code",
-                    p
-                )
-            ),
-            None => consensus = Some(pkc.clone()),
-        }
-    }
-    let (expected_pk, chain_code) = consensus.unwrap();
-    validate_public_key(&expected_pk)?;
+    validate_public_key(&old_key.public_key)?;
 
     // -- Round 0b: producer random split + P2P --
-    let mut received_splits: HashMap<usize, Scalar> = HashMap::new();
-    let mut my_pieces: HashMap<usize, Scalar> = HashMap::new();
-
-    if let Some(ks) = old_keystore {
-        let lambda_i = Curve25519::lagrange_lambda(i, &active_producers);
-        let xi_scalar = Scalar::new_from_int(ks.xi.to_int());
-        let s_i = lambda_i.mul(&xi_scalar);
-
-        let mut running = s_i.clone();
-        for (idx, &k) in new_player_ordered.iter().enumerate() {
-            if idx + 1 < new_player_ordered.len() {
-                let r = Scalar::new_rand();
-                running = running.sub(&r);
-                let _ = my_pieces.insert(k, r);
-            } else {
-                let _ = my_pieces.insert(k, running.clone());
+    let imported_ui = {
+        let mut sum = SecretSplit::default();
+        if let Some(ks) = old_keystore {
+            let lambda_i = Curve25519::lagrange_lambda(i, &active_producers);
+            *sum.scalar = lambda_i.mul(&ks.xi);
+            // Send one independent random split per peer and keep the remainder locally.
+            for &j in &others {
+                let split = SecretSplit {
+                    scalar: Box::new(Scalar::new_rand()),
+                };
+                *sum.scalar = sum.scalar.sub(&split.scalar);
+                chan.register_send(&split, &sid, "reshare/r0b/split", i, j, 0);
             }
         }
 
-        let _ = received_splits.insert(i, my_pieces[&i].clone());
-        for &j in &others {
-            let _ = chan.register_send(&my_pieces[&j], &sid, "reshare/r0b/split", i, j, 0);
+        let mut incoming: Vec<_> = active_producers
+            .iter()
+            .filter(|&&p| p != i)
+            .map(|&p| (p, SecretSplit::default()))
+            .collect();
+        for (p, split) in &mut incoming {
+            chan.register_recv(split, &sid, "reshare/r0b/split", *p, i, 0);
         }
-    }
+        chan.exchange()
+            .await
+            .catch("ExchangeFailed", "reshare Round 0b")?;
 
-    for &p in &active_producers {
-        if p == i {
-            continue;
+        for (_, split) in incoming {
+            *sum.scalar = sum.scalar.add(&split.scalar);
         }
-        let _ = received_splits.insert(p, Scalar::default());
-    }
-    for &p in &active_producers {
-        if p == i {
-            continue;
-        }
-        let slot = received_splits.get_mut(&p).unwrap();
-        let _ = chan.register_recv(slot, &sid, "reshare/r0b/split", p, i, 0);
-    }
-    chan.exchange()
-        .await
-        .catch("ExchangeFailed", "reshare Round 0b")?;
-
-    let mut ui_scalar = Curve25519::zero().clone();
-    for s in received_splits.values() {
-        ui_scalar = ui_scalar.add(s);
-    }
-    let imported_ui = Some(ui_scalar.to_int());
+        Integer::from_digits(sum.scalar.0.as_bytes(), Order::Lsf)
+    };
 
     // -- Reuse keygen with forced constant term + chain code --
-    let ks = keygen_inner(chan, sid, new_players, i, th, imported_ui, Some(chain_code)).await?;
+    let ks = keygen_inner(
+        chan,
+        sid,
+        new_players,
+        i,
+        th,
+        Some(imported_ui),
+        Some(old_key.chain_code),
+    )
+    .await?;
 
     assert_throw!(
-        ks.public_key() == expected_pk,
+        ks.public_key() == old_key.public_key,
         "InvalidKeyRefresh",
         "reshare: aggregated public key does not match expected"
     );
@@ -195,6 +212,18 @@ mod secure_regression_tests {
     use crate::toy_messenger::ToyMessenger;
     use dashmap::DashMap;
     use std::sync::Arc;
+
+    #[test]
+    fn secret_split_retains_scalar_wire_format() {
+        let scalar = Scalar::new(37);
+        let legacy = serde_pickle::to_vec(&scalar, Default::default()).unwrap();
+        let split: SecretSplit = serde_pickle::from_slice(&legacy, Default::default()).unwrap();
+        assert_eq!(*split.scalar, scalar);
+        let encoded = serde_pickle::to_vec(&split, Default::default()).unwrap();
+        assert_eq!(encoded, legacy);
+        let decoded: Scalar = serde_pickle::from_slice(&encoded, Default::default()).unwrap();
+        assert_eq!(decoded, scalar);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn two_lost_shares_can_reshare_and_sign() {
